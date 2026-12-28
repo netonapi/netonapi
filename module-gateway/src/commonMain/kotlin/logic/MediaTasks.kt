@@ -292,15 +292,13 @@ internal class MediaTasks(private val ledger: SettlementLogic) {
             if (cancel) error("cancel unconfirmed")
             return null
         }
-        if (t.protocol != "openai" && job.status == VideoStatus.Succeeded && job.inline == null && job.url?.startsWith("https://") != true) {
-            ledger.markManualReview(t.sid, Settlement.UPSTREAM_STARTED, Settlement.ACTION_RELEASE, "video output unavailable")
-            return null
-        }
-        update(t, job.status, job.progress, job.seconds, job.usage.tokens.raw)
+        val missing = t.protocol != "openai" && job.status == VideoStatus.Succeeded &&
+            job.inline == null && job.url?.startsWith("https://") != true
+        update(t, job.status, job.progress, job.seconds, job.usage.tokens.raw, missing)
         return job
     }
 
-    private suspend fun update(t: Task, status: VideoStatus, progress: Int?, seconds: Double?, rawUsage: JsonObject? = null) {
+    private suspend fun update(t: Task, status: VideoStatus, progress: Int?, seconds: Double?, rawUsage: JsonObject? = null, missing: Boolean = false) {
         val state = when (status) {
             VideoStatus.Queued -> "queued"
             VideoStatus.Running -> "in_progress"
@@ -319,21 +317,31 @@ internal class MediaTasks(private val ledger: SettlementLogic) {
                 val meter = Json.decodeFromJsonElement<MediaMeter>(Json.parseToJsonElement(t.s.pricingSnapshot).jsonObject.getValue("media"))
                 val count = if (meter.unit != "SECOND") 1 else seconds?.toInt()?.takeIf { it.toDouble() == seconds } ?: 0
                 val usage = if (meter.videoTokens) seedanceUsage(rawUsage) else Usage()
-                val matches = meter.kling == null || seconds == null || seconds == meter.kling.seconds.toDouble()
-                complete(t.s, meter, if (matches) count else 0, usage)
+                complete(t.s, meter, count, usage, seconds, missing)
             } else ledger.requestRelease(sid, Settlement.UPSTREAM_STARTED)
         }
         if (status.terminal) settle(sid)
     }
 
-    suspend fun complete(s: Settlement, meter: MediaMeter, quantity: Int, usage: Usage?) {
+    suspend fun complete(s: Settlement, meter: MediaMeter, quantity: Int, usage: Usage?, seconds: Double? = null, missing: Boolean = false) {
         val amount = runCatching { meter.amounts(checkNotNull(snapshotPrice(s.pricingSnapshot)), usage, quantity) }.getOrNull()
-        if (amount == null || amount.charged > s.reservedAmount) {
+        if (amount == null) {
             ledger.markManualReview(s.settlementId, Settlement.UPSTREAM_STARTED, Settlement.ACTION_RELEASE, "unverified media quantity")
             return
         }
         val u = usage ?: Usage()
-        ledger.markFinalizePending(s.settlementId, meter.evidence(quantity, u), amount.charged, amount.cost,
+        val evidence = meter.evidence(quantity, u, seconds)
+        val failure = when {
+            missing -> "video output unavailable"
+            !meter.matchesDuration(seconds) -> "Kling duration outside requested tier"
+            amount.charged > s.reservedAmount -> "media charge exceeds reservation"
+            else -> null
+        }
+        if (failure != null) {
+            ledger.releaseUndelivered(s.settlementId, evidence, amount.cost, failure)
+            return
+        }
+        ledger.markFinalizePending(s.settlementId, evidence, amount.charged, amount.cost,
             "ok", true, s.channelId, s.upstreamModel, latencyMs = nowMs() - (s.createdAt ?: nowMs()), usage = u)
     }
 

@@ -287,21 +287,7 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
         releaseReservation(s)
 
         // ② usage_log（完整维度，与扣款同事务；worker 重放时维度取自 settlement 行）
-        UsageLogTable.insert(
-            UsageLog(
-                userId = s.userId, tokenId = s.tokenId, channelId = s.channelId ?: 0,
-                requestModel = s.requestModel,
-                upstreamModel = s.upstreamModel.ifEmpty { s.requestModel },
-                promptTokens = s.promptTokens, completionTokens = s.completionTokens,
-                cacheReadTokens = s.cacheReadTokens, cacheWriteTokens = s.cacheWriteTokens,
-                charged = charged, cost = s.cost,
-                // 归因取自结算行、不重新解析一次：worker 重放时组配置可能已经改了，
-                // 而这笔钱是按 reserve 当时的组算的，日志必须说清**当时**的归属。
-                groupCode = s.groupCode, groupSource = s.groupSource,
-                ttfbMs = s.ttfbMs, latencyMs = s.latencyMs, stream = s.stream,
-                status = s.outcome ?: Settlement.OUTCOME_OK,
-            )
-        )
+        insertUsage(s, charged)
 
         // ③ 扣款 + 台账（稳定幂等键；若待扣状态已有同名流水则回滚，等待复核）
         if (charged > 0) {
@@ -353,6 +339,32 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
         }
     }
 
+    internal suspend fun releaseUndelivered(sid: String, evidence: String, cost: Long, reason: String): TransitionResult {
+        require(cost >= 0)
+        return cas(sid, Settlement.UPSTREAM_STARTED, Settlement.RELEASE_PENDING,
+            extraSet = "charged = 0, cost = :co, usage_json = :ev, outcome = 'undelivered', last_error = :reason, retry_action = 'RELEASE'",
+            extraParams = mapOf("co" to cost, "ev" to evidence, "reason" to reason),
+            downstream = setOf(Settlement.RELEASE_PENDING, Settlement.RELEASED))
+    }
+
+    private suspend fun insertUsage(s: Settlement, charged: Long) {
+        UsageLogTable.insert(
+            UsageLog(
+                userId = s.userId, tokenId = s.tokenId, channelId = s.channelId ?: 0,
+                requestModel = s.requestModel,
+                upstreamModel = s.upstreamModel.ifEmpty { s.requestModel },
+                promptTokens = s.promptTokens, completionTokens = s.completionTokens,
+                cacheReadTokens = s.cacheReadTokens, cacheWriteTokens = s.cacheWriteTokens,
+                charged = charged, cost = s.cost,
+                // 归因取自结算行、不重新解析一次：worker 重放时组配置可能已经改了，
+                // 而这笔钱是按 reserve 当时的组算的，日志必须说清**当时**的归属。
+                groupCode = s.groupCode, groupSource = s.groupSource,
+                ttfbMs = s.ttfbMs, latencyMs = s.latencyMs, stream = s.stream,
+                status = s.outcome ?: Settlement.OUTCOME_OK,
+            )
+        )
+    }
+
     private suspend fun releaseInTx(settlementId: String, leaseOwner: String?): TransitionResult {
         val db = neton.database.dbContext()
         val s = lockSettlement(settlementId) ?: return TransitionResult.NotFound
@@ -361,6 +373,7 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
         if (leaseOwner != null && s.leaseOwner != leaseOwner) return TransitionResult.Conflict("lease")
 
         releaseReservation(s)
+        if (s.outcome == "undelivered") insertUsage(s, 0L)
         val n = db.execute(
             "UPDATE gateway_settlements SET status = :rel, lease_owner = NULL, lease_until = 0 WHERE settlement_id = :sid AND status = :pending",
             mapOf("rel" to Settlement.RELEASED, "sid" to settlementId, "pending" to Settlement.RELEASE_PENDING),

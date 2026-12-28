@@ -9,6 +9,16 @@ class VideoPricingTest {
     private val request = """{"version":"kling-v2-5-turbo","seconds":5,"mode":"std","sound":"off"}"""
     private fun rate(vararg specs: KlingSpec) = MediaRate("demo","REQUEST",kling=specs.toList())
 
+    @Test fun klingTimingDoesNotRepriceRequest() {
+        val meter = MediaMeter("REQUEST", 1, "", 1, kling = spec)
+        for (duration in listOf(null, 4.9, 5.0, 5.04, 5.1)) assertTrue(meter.matchesDuration(duration))
+        for (duration in listOf(0.0, 4.89, 5.11, 10.0, Double.NaN, Double.POSITIVE_INFINITY))
+            assertFalse(meter.matchesDuration(duration))
+        val evidence = Json.parseToJsonElement(meter.evidence(1, Usage(), 5.04)).jsonObject
+        assertEquals(5.04, evidence.getValue("reportedSeconds").jsonPrimitive.double)
+        assertEquals(1, evidence.getValue("quantity").jsonPrimitive.int)
+    }
+
     @Test fun videoTokensRequireConsistentFinalUsage() {
         fun parse(text: String) = seedanceUsage(Json.parseToJsonElement(text).jsonObject)
         assertEquals(Usage(completionTokens=17),parse("""{"total_tokens":17}"""))

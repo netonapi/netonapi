@@ -56,9 +56,14 @@ internal data class MediaMeter(val unit: String, val limit: Int, val size: Strin
     fun snapshot(json: String) = JsonObject(Json.parseToJsonElement(json).jsonObject +
         ("media" to Json.encodeToJsonElement(this))).toString()
 
-    fun evidence(count: Int, usage: Usage) = JsonObject(Json.parseToJsonElement(usageJson(usage)).jsonObject +
+    // Output timestamps may include encoder padding. Never change the purchased SKU.
+    fun matchesDuration(seconds: Double?) = kling == null || seconds == null ||
+        (seconds.isFinite() && seconds in (kling.seconds - 0.1)..(kling.seconds + 0.1))
+
+    fun evidence(count: Int, usage: Usage, seconds: Double? = null) = JsonObject(Json.parseToJsonElement(usageJson(usage)).jsonObject +
         mapOf("quantity" to JsonPrimitive(if (videoTokens) usage.completionTokens else count), "unit" to JsonPrimitive(unit), "size" to JsonPrimitive(size),
             "factor" to JsonPrimitive(factor)) +
+        (seconds?.takeIf { it.isFinite() }?.let { mapOf("reportedSeconds" to JsonPrimitive(it)) } ?: emptyMap()) +
         (kling?.let { mapOf("kling" to Json.encodeToJsonElement(it)) } ?: emptyMap())).toString()
 
     companion object {
