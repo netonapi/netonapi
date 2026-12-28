@@ -125,10 +125,7 @@ fun main(args: Array<String>) {
 
         // ====== 支付回调地址（module-finance 的 hook 由装配层给）======
         // 部署在哪个域名下是**部署事实**，payment 模块无从知道，所以它把 notifyUrlOf / returnUrlOf
-        // 留成默认空串，等装配层经 PayCallbackHooks 填。不绑的话 FinanceRuntimeBootstrap 回落到两个 hook 全空：
-        // 下单照样成功、支付照样到账（PayOrderReconcileJob 每十分钟查一次单兜底），
-        // 只是渠道永不回调，而且用户付完停在渠道自己的页面上回不来。
-        //
+        // Finance 在预下单及用户渠道列表中校验真实渠道的 HTTPS 回调地址。
         // 必须在 bind 阶段就位：FinanceRuntimeBootstrap 在模块初始化（Neton.kt:320）里用 getOrNull
         // 把 hook **读走一次**，晚一步就永远是 null（与下面邀请奖励注册表同一条时序）。
         // 两个值声明在这里而不是更靠后的 bind 区，是因为 onStart 要拿它们记日志 ——
@@ -177,9 +174,7 @@ fun main(args: Array<String>) {
             // 只有这一行日志可看（未装配时整条链路是静默的，契约如此）。
             inviteRewards.attach(ctx)
 
-            // 支付回调地址配没配，运行期只有这里看得出来：没配的话下单照样成功、钱照样到账
-            // （对账任务兜底），症状要等到用户问「付完了怎么页面没动」才浮现。所以照邀请奖励
-            // 那行的做法，把生效值在启动时念出来。
+            // 区分新单的回调要求和历史待支付订单的查单兜底。
             val payLog = ctx.get(LoggerFactory::class).get("payment.callback-url")
             // 后果由调用方逐项给：两项退化在不同地方，写成一句共用文案的话，
             // 其中一行会说谎（return_url 没配与「渠道会不会回调」毫无关系），
@@ -191,7 +186,7 @@ fun main(args: Array<String>) {
             // 而一旦停用，这行 WARN 承诺的兜底就不存在了（钱到账、额度永远不发）。
             reportCallbackUrl(
                 payLog, ENV_PAY_NOTIFY_BASE, notifyBase, "notify_url 基址",
-                "渠道不会主动回调，到账只能靠定时任务 pay-order-reconcile 查单兜底"
+                "支付宝和微信新单需要 HTTPS 回调，历史待支付订单请检查 pay-order-reconcile 查单任务"
                     + "（十分钟一轮，前提是它在后台是启用的）。",
             )
             reportCallbackUrl(
@@ -231,8 +226,8 @@ fun main(args: Array<String>) {
                 if (reconcile != null && !reconcile.enabled) {
                     payLog.error(
                         "两条到账路径同时断掉：$ENV_PAY_NOTIFY_BASE 未生效，而定时任务 " +
-                            "$PAY_RECONCILE_JOB_ID 处于停用状态 —— 真实支付的钱会到账，但额度永远不会发放。" +
-                            "启用那个任务、或配上回调基址，二者至少留一条。",
+                            "$PAY_RECONCILE_JOB_ID 处于停用状态，历史待支付订单可能无法自动入账。" +
+                            "请恢复查单任务，并在开放真实渠道前配置 HTTPS 回调。",
                         mapOf("env" to ENV_PAY_NOTIFY_BASE, "job" to PAY_RECONCILE_JOB_ID),
                     )
                 }

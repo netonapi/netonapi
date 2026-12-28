@@ -86,7 +86,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: neton-application/neton-application-module-account
-          ref: 48e7c3e59f35de52735eccb1c42aa956a2d5a942
+          ref: bd6e9595b5fc37d9777b4431226eda8c9fd71430
           token: ${{ env.NETON_CI_TOKEN }}
           path: Neton/neton-application-module-account
 
@@ -94,7 +94,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: neton-application/neton-application-module-member
-          ref: 6525b01eee86c941e4eb66914e5f9a2f3944f768
+          ref: 74791842c73855eac2fd2877ad565db518fe48bb
           token: ${{ env.NETON_CI_TOKEN }}
           path: Neton/neton-application-module-member
 
@@ -102,7 +102,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: neton-application/neton-application-module-finance
-          ref: 1fdee51f6ac64433a7048b2e66ffe6115d9e4458
+          ref: 69f93b9691f5f471b420c60d995f89b17babb548
           token: ${{ env.NETON_CI_TOKEN }}
           path: Neton/neton-application-module-finance
 
@@ -239,7 +239,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: neton-application/neton-application-module-account
-          ref: 48e7c3e59f35de52735eccb1c42aa956a2d5a942
+          ref: bd6e9595b5fc37d9777b4431226eda8c9fd71430
           token: ${{ env.NETON_CI_TOKEN }}
           path: Neton/neton-application-module-account
 
@@ -247,7 +247,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: neton-application/neton-application-module-member
-          ref: 6525b01eee86c941e4eb66914e5f9a2f3944f768
+          ref: 74791842c73855eac2fd2877ad565db518fe48bb
           token: ${{ env.NETON_CI_TOKEN }}
           path: Neton/neton-application-module-member
 
@@ -255,7 +255,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: neton-application/neton-application-module-finance
-          ref: 1fdee51f6ac64433a7048b2e66ffe6115d9e4458
+          ref: 69f93b9691f5f471b420c60d995f89b17babb548
           token: ${{ env.NETON_CI_TOKEN }}
           path: Neton/neton-application-module-finance
 
