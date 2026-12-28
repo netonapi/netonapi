@@ -1,6 +1,13 @@
 package controller.admin.settlement
 
 import kotlinx.serialization.Serializable
+import logic.SettlementReview
+import logic.MediaRate
+import logic.MediaTasks
+import logic.MediaRow
+import logic.mediaRates
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import logic.SettlementLogic
 import logic.SettlementWorker
 import model.Settlement
@@ -10,9 +17,6 @@ import table.SettlementTable
 
 @Serializable
 data class TickRequest(
-    val reserveTtlMs: Long? = null,
-    val upstreamTtlMs: Long? = null,
-    val maxAttempts: Int? = null,
     val batch: Int? = null,
 )
 
@@ -34,19 +38,39 @@ class SettlementController(
     private val settlementLogic: SettlementLogic,
 ) {
 
+    @Get("/media")
+    @Permission("gateway:settlement:query")
+    suspend fun media(): List<MediaRow> = MediaTasks(settlementLogic).recent()
+
+    @Get("/media-rates")
+    @Permission("gateway:settlement:query")
+    suspend fun rates(): List<MediaRate> = mediaRates()
+
+    @Post("/media-rate")
+    @Permission("gateway:price:update")
+    suspend fun rate(@Body rate: MediaRate, identity: neton.core.interfaces.Identity): MediaRate {
+        try { rate.validate() } catch (_: IllegalArgumentException) {
+            logic.rejectField("mediaRate", logic.GatewayErrorCodes.PRICE_INVALID)
+        }
+        neton.database.dbContext().execute("""INSERT INTO gateway_media_rates(model,unit,sizes,kling_specs,updated_by,updated_at)
+            VALUES(:model,:unit,:sizes,:specs,:actor,:now) ON CONFLICT(model) DO UPDATE SET unit=excluded.unit,
+            sizes=excluded.sizes,kling_specs=excluded.kling_specs,updated_by=excluded.updated_by,updated_at=excluded.updated_at""",
+            mapOf("model" to rate.model, "unit" to rate.unit, "sizes" to Json.encodeToString(rate.sizes), "specs" to Json.encodeToString(rate.kling),
+                "actor" to identity.id.toLong(), "now" to kotlin.time.Clock.System.now().toEpochMilliseconds()))
+        return rate
+    }
+
     @Post("/tick")
     @Permission("gateway:settlement:tick")
     suspend fun tick(@Body request: TickRequest?): TickResponse {
-        val d = SettlementWorker.Config()
-        val cfg = SettlementWorker.Config(
-            reserveTtlMs = request?.reserveTtlMs ?: d.reserveTtlMs,
-            upstreamTtlMs = request?.upstreamTtlMs ?: d.upstreamTtlMs,
-            maxAttempts = request?.maxAttempts ?: d.maxAttempts,
-            batch = request?.batch ?: d.batch,
-        )
-        val r = worker.tick(cfg)
+        val r = worker.tick(SettlementWorker.Config(batch = request?.batch?.coerceIn(1, 100) ?: 20))
         return TickResponse(r.claimed, r.finalized, r.released, r.manualReview, r.retried)
     }
+
+    @Post("/resolve")
+    @Permission("gateway:settlement:resolve")
+    suspend fun resolve(@Body request: SettlementReview, identity: neton.core.interfaces.Identity): Settlement =
+        settlementLogic.resolve(request, identity.id.toLong())
 
     /** 待人工处理的结算（预留仍被持有，需要人工判断上游是否已计费）。 */
     @Get("/manual-review")

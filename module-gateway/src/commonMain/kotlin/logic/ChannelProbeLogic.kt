@@ -96,7 +96,7 @@ class ChannelProbeLogic(private val log: Logger, private val channelLogic: Chann
         val body = if (upstream.id == "openai") mapped.body else ProtocolCodecs.requestFromHub(upstream.id)(mapped.body)
         val path = RelayEngine.upstreamPathFor(upstream, channel, "/v1/chat/completions", mapped.upstreamModel, stream = false)
         val url = channel.apiBase() + path
-        val finalBody = upstream.upstreamBody(body, mapped.upstreamModel, false)
+        val finalBody = upstream.upstreamBody(channel.adaptChat(body), mapped.upstreamModel, false)
         val headers = try { upstream.requestHeaders(key.apiKey, "POST", url, finalBody, channel) } catch (e: HttpClientException) {
             // Vertex 换 token 时 token_uri 被出站策略拒绝
             val code = NetGuard.rejectionCode(e.error)
@@ -154,7 +154,8 @@ class ChannelProbeLogic(private val log: Logger, private val channelLogic: Chann
                 "$base/openai/deployments?api-version=$v" to ::openAiIds
             }
             "gemini" -> "$base/v1beta/models?pageSize=1000" to ::geminiNames
-            else -> "$base/v1/models" to ::openAiIds
+            "ollama" -> "$base/api/tags" to ::ollamaNames
+            else -> "$base${vendors[channel.type]?.chatBase ?: "/v1"}/models" to ::openAiIds
         }
         val headers = upstream.upstreamHeaders(key.apiKey).filterKeys { !it.equals("Content-Type", ignoreCase = true) }
         val request = HttpClientRequest(method = HttpClientMethod.Get, url = url, headers = HttpHeaders.from(headers))
@@ -181,6 +182,10 @@ class ChannelProbeLogic(private val log: Logger, private val channelLogic: Chann
     private fun openAiIds(body: String): List<String> =
         kotlinx.serialization.json.Json.parseToJsonElement(body).jsonObject["data"]!!.jsonArray
             .mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull }
+
+    private fun ollamaNames(body: String): List<String> =
+        kotlinx.serialization.json.Json.parseToJsonElement(body).jsonObject["models"]!!.jsonArray
+            .mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }
 
     private fun geminiNames(body: String): List<String> =
         kotlinx.serialization.json.Json.parseToJsonElement(body).jsonObject["models"]!!.jsonArray

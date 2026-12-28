@@ -12,7 +12,7 @@ import neton.core.http.ValidationException
 import neton.core.interfaces.Identity
 import neton.logging.Logger
 
-/** 充值页的开通状态（GET /app/gateway/recharge/options）。price 单位与 pay_orders.price 相同（法币最小单位，分）。 */
+/** 充值页的开通状态（GET /app/gateway/recharge/options）。price 单位与 finance_orders.price 相同（法币最小单位，分）。 */
 @Serializable
 data class RechargeOptionsVO(
     /** 在线充值是否开通（部署配了充值汇率）；还要有可用支付渠道，控制台才显示表单。 */
@@ -25,7 +25,7 @@ data class RechargeOptionsVO(
 
 @Serializable
 data class RechargeRequest(
-    /** 要支付的法币金额，单位与 payment 的 pay_orders.price 一致。额度由服务端按汇率算出。 */
+    /** 要支付的法币金额，单位与 payment 的 finance_orders.price 一致。额度由服务端按汇率算出。 */
     val price: Long,
     /** 支付渠道 code。payment **没有默认渠道**，留空一律拒绝（见 [RechargeController.create]）。 */
     val channelCode: String? = null,
@@ -60,7 +60,7 @@ data class RechargeStatusVO(
     val merchantOrderId: String,
     /** 会入账的网关额度 μUSD。下单那一刻按汇率算定，之后不再变：改汇率不追溯已下的单。 */
     val amountMicro: Long,
-    /** 实收法币金额，单位同 payment 的 pay_orders.price。 */
+    /** 实收法币金额，单位同 payment 的 finance_orders.price。 */
     val price: Long,
     /**
      * 0=待支付 1=已入账 2=已关闭（下单失败时由服务端关掉，见 QuotaRechargeLogic.close）。

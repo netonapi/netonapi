@@ -17,7 +17,10 @@ object UsageExtractor {
      * Responses API 的 input_/output_tokens（缓存命中在 input_tokens_details.cached_tokens）。
      */
     fun fromUsageObject(usage: JsonObject): Usage {
-        fun int(o: JsonObject?, k: String) = (o?.get(k) as? JsonPrimitive)?.intOrNull
+        fun int(o: JsonObject?, k: String): Int? {
+            val value = o?.get(k) ?: return null
+            return (value as? JsonPrimitive)?.intOrNull ?: -1
+        }
         val details = (usage["prompt_tokens_details"] ?: usage["input_tokens_details"]) as? JsonObject
         // rerank / 部分 embeddings 只给 total_tokens：全算输入
         val totalOnly = if (usage["prompt_tokens"] == null && usage["input_tokens"] == null) int(usage, "total_tokens") else null
@@ -28,7 +31,9 @@ object UsageExtractor {
         val hit = int(usage, "prompt_cache_hit_tokens")
         val miss = int(usage, "prompt_cache_miss_tokens")
         if (hit != null || miss != null) {
-            prompt = maxOf(prompt, (hit ?: 0) + (miss ?: 0))
+            val sum = (hit ?: 0).toLong() + (miss ?: 0)
+            if (prompt < 0 || cached < 0 || (hit ?: 0) < 0 || (miss ?: 0) < 0 || sum > Int.MAX_VALUE) return Usage(-1)
+            prompt = maxOf(prompt, sum.toInt())
             cached = maxOf(cached, hit ?: 0)
         }
         return Usage(

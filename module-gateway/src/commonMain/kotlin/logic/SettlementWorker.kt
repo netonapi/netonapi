@@ -26,7 +26,7 @@ class SettlementWorker(
         /** RESERVED 超过此时长仍未调上游 → 释放预留 */
         val reserveTtlMs: Long = 60_000,
         /** UPSTREAM_STARTED 超过此时长未收尾 → 转人工（不自动退款：可能已产生真实费用） */
-        val upstreamTtlMs: Long = 10 * 60_000,
+        val upstreamTtlMs: Long = 35 * 60_000,
         val leaseMs: Long = 30_000,
         val maxAttempts: Int = 8,
         val batch: Int = 20,
@@ -41,20 +41,38 @@ class SettlementWorker(
         val retried: Int = 0,
     )
 
-    private val owner = SecureRandom.hex(16)
 
     suspend fun tick(cfg: Config = Config()): TickResult {
+        // Keep financial recovery independent of remote read failures.
+        try {
+            kotlinx.coroutines.withTimeoutOrNull(35_000) { MediaTasks(settlementLogic).sweep() }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+          catch (_: Exception) { log.warn("media polling deferred") }
         val now = nowMs()
-        val ids = claim(cfg, now)
+        val owner = SecureRandom.hex(16)
+        val cutoff = now - 60 * 60_000L
+        val ids = claim(cfg, now, owner, cutoff)
         if (ids.isEmpty()) return TickResult()
 
         var finalized = 0; var released = 0; var manual = 0; var retried = 0
         for (sid in ids) {
             val s = settlementLogic.bySid(sid) ?: continue
+            if (s.leaseOwner != owner) continue
             when (s.status) {
+                Settlement.MANUAL_REVIEW ->
+                    when (val r = runCatchingDb { settlementLogic.expireUnmetered(sid, owner, cutoff) }) {
+                        is SettlementLogic.TransitionResult.Applied,
+                        is SettlementLogic.TransitionResult.AlreadyDone -> released++
+                        else -> {
+                            log.error("automatic release blocked sid=$sid result=$r")
+                            backoff(cfg, s, "automatic release blocked: $r")
+                            retried++
+                        }
+                    }
+
                 Settlement.FINALIZE_PENDING ->
-                    if (s.attempts >= cfg.maxAttempts) {
-                        settlementLogic.markManualReview(sid, s.status, Settlement.ACTION_FINALIZE, s.lastError)
+                    if (s.attempts > cfg.maxAttempts) {
+                        settlementLogic.markManualReview(sid, s.status, Settlement.ACTION_FINALIZE, s.lastError, owner)
                         manual++
                     } else when (val r = runCatchingDb { settlementLogic.finalize(sid, owner) }) {
                         is SettlementLogic.TransitionResult.Applied,
@@ -63,8 +81,8 @@ class SettlementWorker(
                     }
 
                 Settlement.RELEASE_PENDING ->
-                    if (s.attempts >= cfg.maxAttempts) {
-                        settlementLogic.markManualReview(sid, s.status, Settlement.ACTION_RELEASE, s.lastError)
+                    if (s.attempts > cfg.maxAttempts) {
+                        settlementLogic.markManualReview(sid, s.status, Settlement.ACTION_RELEASE, s.lastError, owner)
                         manual++
                     } else when (val r = runCatchingDb { settlementLogic.release(sid, owner) }) {
                         is SettlementLogic.TransitionResult.Applied,
@@ -74,7 +92,7 @@ class SettlementWorker(
 
                 // C1：预留后从未调上游 → 安全释放
                 Settlement.RESERVED -> {
-                    settlementLogic.requestRelease(sid, Settlement.RESERVED)
+                    settlementLogic.requestRelease(sid, Settlement.RESERVED, owner)
                     if (settlementLogic.release(sid, null) is SettlementLogic.TransitionResult.Applied) released++
                 }
 
@@ -82,7 +100,7 @@ class SettlementWorker(
                 Settlement.UPSTREAM_STARTED -> {
                     settlementLogic.markManualReview(
                         sid, s.status, Settlement.ACTION_FINALIZE,
-                        "upstream started but never finalized within TTL; reservation held for manual review",
+                        "upstream started but never finalized within TTL; reservation held for manual review", owner,
                     )
                     log.warn("settlement stuck after upstream call sid=$sid userId=${s.userId} reserved=${s.reservedAmount} → MANUAL_REVIEW")
                     manual++
@@ -93,7 +111,7 @@ class SettlementWorker(
     }
 
     /** 阶段 A：短事务内选出并打租约，提交后立即释放 settlement 行锁。 */
-    private suspend fun claim(cfg: Config, now: Long): List<String> {
+    private suspend fun claim(cfg: Config, now: Long, owner: String, cutoff: Long): List<String> {
         val db = neton.database.dbContext()
         return db.transaction {
             val rows = db.fetchAll(
@@ -101,13 +119,14 @@ class SettlementWorker(
                 SELECT settlement_id FROM gateway_settlements
                  WHERE lease_until <= :now
                    AND ( (status IN ('FINALIZE_PENDING','RELEASE_PENDING') AND next_retry_at <= :now)
-                      OR (status = 'RESERVED'         AND created_at + :rttl  <= :now)
-                      OR (status = 'UPSTREAM_STARTED' AND created_at + :uttl <= :now) )
-                 ORDER BY next_retry_at
+                      OR (status = 'RESERVED'         AND created_at <= :rttl)
+                      OR (status = 'UPSTREAM_STARTED' AND created_at <= :uttl)
+                      OR ($EXPIRABLE_REVIEW AND next_retry_at <= :now) )
+                 ORDER BY next_retry_at, created_at, id
                  LIMIT :lim
                  FOR UPDATE SKIP LOCKED
                 """.trimIndent(),
-                mapOf("now" to now, "rttl" to cfg.reserveTtlMs, "uttl" to cfg.upstreamTtlMs, "lim" to cfg.batch),
+                mapOf("now" to now, "rttl" to now - cfg.reserveTtlMs, "uttl" to now - cfg.upstreamTtlMs, "cutoff" to cutoff, "lim" to cfg.batch),
             ).mapNotNull { it.stringOrNull("settlement_id")?.trim() }
             log.info("settlement worker claim: ${rows.size} row(s) now=$now reserveTtl=${cfg.reserveTtlMs} upstreamTtl=${cfg.upstreamTtlMs}")
             for (sid in rows) {
@@ -125,7 +144,7 @@ class SettlementWorker(
     private suspend fun backoff(cfg: Config, s: Settlement, error: String) {
         val exp = cfg.baseBackoffMs shl minOf(s.attempts, 6)
         val jitter = (SecureRandom.bytes(1)[0].toInt() and 0xFF) * exp / 512   // 0..~50%
-        settlementLogic.scheduleRetry(s.settlementId, s.status, nowMs() + exp + jitter, error)
+        settlementLogic.scheduleRetry(s.settlementId, s.status, nowMs() + exp + jitter, error, checkNotNull(s.leaseOwner))
     }
 
     private suspend fun runCatchingDb(

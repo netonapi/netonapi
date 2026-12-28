@@ -1,5 +1,10 @@
 package logic
 
+import neton.ai.adapter.video.VideoWire
+import neton.ai.adapter.NativeImageModel
+import neton.ai.adapter.OllamaFrames
+import neton.ai.adapter.openaicompatible.OpenAiVideoWire
+
 import neton.core.http.HttpHeaders
 
 import kotlinx.coroutines.flow.collect
@@ -66,11 +71,16 @@ class RelayEngine(
      * [requestUsage] = 上游不给 usage 时按请求侧算的用量（TTS 按输入字符数计）。
      */
     class RelayExtras(
+        val nativeVideo: String? = null,
+        val remixId: String? = null,
         val bodyBytes: ByteArray? = null,
         val contentType: String? = null,
         val binaryResponse: Boolean = false,
         val requestUsage: Usage? = null,
     )
+    private var remix: RemixSource? = null
+    private var controls: ChatControls? = null
+    private var meter: MediaMeter? = null
     private var extras: RelayExtras = RelayExtras()
 
     suspend fun relay(ctx: HttpContext, userId: Long, tokenId: Long, inbound: ProtocolAdapter, path: String, rawBodyOverride: String? = null, extras: RelayExtras = RelayExtras()) {
@@ -86,7 +96,25 @@ class RelayEngine(
     private suspend fun relayInner(ctx: HttpContext, userId: Long, tokenId: Long, inbound: ProtocolAdapter, path: String, rawBodyOverride: String? = null) {
         val startMs = now()
         if (verificationLogic == null) verificationLogic = ctx.getApplicationContext()?.getOrNull(ChannelVerificationLogic::class)
-        val rawBody = rawBodyOverride ?: ctx.request.text()
+        val original = rawBodyOverride ?: ctx.request.text()
+        val incoming = if (path == IMAGES_PATH || path == EDIT_PATH) {
+            runCatching { canonicalImageBody(original) }.getOrElse {
+                return respondError(ctx,inbound,400,"invalid_image_parameters","invalid or conflicting parameters")
+            }
+        } else original
+        val rawBody = extras.remixId?.let { parent ->
+            val src = MediaTasks(settlementLogic).source(parent, userId, tokenId)
+                ?: return respondError(ctx, inbound, 404, "video_not_found", "source video unavailable")
+            remix = src
+            val prompt = runCatching { Json.parseToJsonElement(incoming).jsonObject.text("prompt") }.getOrNull()
+            if (prompt.isNullOrBlank()) return respondError(ctx, inbound, 400, "invalid_prompt", "prompt required")
+            kotlinx.serialization.json.buildJsonObject {
+                put("model", kotlinx.serialization.json.JsonPrimitive(src.model))
+                put("prompt", kotlinx.serialization.json.JsonPrimitive(prompt))
+                put("seconds", kotlinx.serialization.json.JsonPrimitive(src.meter.limit))
+                if (src.meter.size.isNotEmpty()) put("size", kotlinx.serialization.json.JsonPrimitive(src.meter.size))
+            }.toString()
+        } ?: incoming
 
         val token = tokenLogic.get(tokenId)
         if (token == null || token.status != 1) return respondError(ctx, inbound, 401, "invalid_token", "token not found or disabled")
@@ -147,12 +175,22 @@ class RelayEngine(
         ) return respondError(ctx, inbound, 403, "model_not_allowed", "model '$requestModel' not allowed for this token")
 
         // 端点能力路由：/v1/embeddings 之类只能落到声明了该能力的渠道（否则上游必然 404，钱已预留、日志已脏）
+        if (path in operations && !validOperation(path, Json.parseToJsonElement(rawBody).jsonObject))
+            return respondError(ctx, inbound, 400, "invalid_request_error", "invalid non-streaming operation input")
         val capability = RelayRouter.capabilityFor(path)
-        val enabledChannels = channelLogic.listEnabled()
+        val chat = if (path == CHAT_COMPLETIONS_PATH) Json.parseToJsonElement(rawBody).jsonObject else null
+        controls = chat?.get("neton")?.let {
+            runCatching { ChatControls(it.jsonObject) }.getOrElse {
+                return respondError(ctx, inbound, 400, "invalid_controls", "invalid thinking or cache configuration")
+            }
+        }
+        val enabledChannels = channelLogic.listEnabled().filter {
+            it.supportsRoute(path) && controls?.supports(it,requestModel) != false
+        }
         var candidates = RelayRouter.candidates(enabledChannels, requestModel, group, now(), capability)
         // 模型名推理尾缀（V017，§4.3）：完整名字没有渠道、且有开启了该开关的渠道服务去掉尾缀后的模型时，
         // 按基础模型路由与计价，推理意图按客户端协议写进请求体
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && capability == "chat") {
             val parsed = neton.ai.protocol.convert.ReasoningSuffix.parse(requestModel)
             val reasoning = parsed.reasoning
             if (reasoning != null) {
@@ -206,20 +244,37 @@ class RelayEngine(
         if (quote != null && quote.source != PriceBook.SOURCE_PLATFORM) {
             log.info("relay price rule applied model=$requestModel user=$userId group=$group source=${quote.source} mode=${quote.rule?.mode} ratio=$ratio")
         }
+        if (path == MODERATION && salePrice != null && salePrice.perRequestPrice == null)
+            return respondError(ctx, inbound, 400, "moderation_request_price_required", "moderation requires per-request pricing")
         val noOutput = isNoOutputPath(path)
         val reservePrice = salePrice?.let { PricingTiers.mostExpensive(it) }
-        val reserveAmount = when (val rc = ReserveCalc.compute(rawBody, reservePrice, ratio, inputUpperBytes = extras.bodyBytes?.size, noOutput = noOutput)) {
+        if (path in mediaPaths && salePrice != null) {
+            val rate = mediaRates(requestModel).singleOrNull()
+            meter = runCatching { MediaMeter.parse(path, rawBody, rate, salePrice.perRequestPrice == null) }.getOrNull()
+                ?: return respondError(ctx, inbound, 400, "invalid_media_parameters", "check media pricing, size, n, seconds and stream")
+        }
+        val reserveAmount = when (val rc = ReserveCalc.compute(rawBody, reservePrice, ratio,
+            inputUpperBytes = extras.bodyBytes?.size, noOutput = noOutput, media = meter != null)) {
             is ReserveCalc.Result.NoPrice ->
                 return respondError(ctx, inbound, 400, "model_not_priced", "model '$requestModel' has no pricing configured")
             is ReserveCalc.Result.NoOutputCap ->
                 return respondError(ctx, inbound, 400, "output_cap_required", "max_tokens is required for model '$requestModel'")
-            is ReserveCalc.Result.Ok -> rc
+            is ReserveCalc.Result.Ok -> meter?.let { m ->
+                val units = if (m.unit == "TOKEN") m.limit else 1
+                val scaled = runCatching {
+                    val base = m.scale(rc.amount, m.limit)
+                    require(base <= Long.MAX_VALUE / units)
+                    base * units
+                }.getOrNull() ?: return respondError(ctx, inbound, 400, "invalid_media_price", "media amount overflow")
+                rc.copy(amount = scaled)
+            } ?: rc
         }
         // 预扣用了模型的默认输出上限（请求没带）→ 把它写进转发的请求，预扣才是真上界（见 OutputCap）
-        val defaultCap = reservePrice?.takeIf { !noOutput && it.perRequestPrice == null }?.defaultMaxOutputTokens
-        val forwardBody = if (defaultCap != null && extras.bodyBytes == null) {
-            OutputCap.inject(rawBody, if (path == RESPONSES_PATH) "responses" else inbound.id, defaultCap)
-        } else rawBody
+        val defaultCap = reservePrice?.takeIf { meter == null && !noOutput && it.perRequestPrice == null }?.defaultMaxOutputTokens
+        val cleanBody = if (controls == null) rawBody else kotlinx.serialization.json.JsonObject(checkNotNull(chat) - "neton").toString()
+        val forwardBody = if (defaultCap != null && path != COMPACT && extras.bodyBytes == null) {
+            OutputCap.inject(cleanBody, if (path == RESPONSES_PATH) "responses" else inbound.id, defaultCap)
+        } else cleanBody
         // 客户端幂等键：先校验原始字节长度（不截断、不哈希超长值），再存定长 SHA-256
         val idemRaw = ctx.request.header("Idempotency-Key")
         if (idemRaw != null && idemRaw.encodeToByteArray().size !in 1..255) {
@@ -250,18 +305,33 @@ class RelayEngine(
         val responsesRejection: String? by lazy { logic.protocol.ResponsesBridge.rejection(rawBody) }
         val tried = mutableSetOf<Long>()
         var lastError: String? = null
-        val maxAttempts = minOf(3, candidates.size)
+        val maxAttempts = if (meter != null || path in operations) 1 else minOf(3, candidates.size)
 
-        repeat(maxAttempts) {
+        var attempts = 0
+        repeat(candidates.size) {
+            if (attempts >= maxAttempts) return@repeat
             val channel = RelayRouter.pick(candidates, tried, Random) ?: return@repeat
             tried += channel.id
+            val parent = remix
+            val protocols = channel.capabilities.split(',').map(String::trim)
+            if (meter?.videoTokens == true && "video_doubao" !in protocols) return@repeat
+            if (meter?.kling != null && NativeVideo.KLING !in protocols) return@repeat
+            if (parent != null && (channel.id != parent.channel || parent.origin != neton.security.digest.Sha256.hex(channel.apiBase()) ||
+                channel.capabilities.split(',').any { it.trim() in videoProtocols })) return@repeat
+            if (path == VIDEO_PATH && (channel.type != "openai_compatible" ||
+                    channel.capabilities.split(',').count { it.trim() in videoProtocols } > 1)) return@repeat
+            if (extras.nativeVideo?.removeSuffix("_image")?.let { it !in channel.capabilities.split(',').map(String::trim) } == true) return@repeat
+            if ((meter != null || path in operations) && !channel.paramOverride.isNullOrBlank() && channel.paramOverride != "{}") {
+                lastError = "media channel cannot override metered parameters"
+                return@repeat
+            }
             val upstream = adapterForChannel(channel.type)
             if (upstream == null) {
                 lastError = "unknown channel type ${channel.type}"
                 return@repeat
             }
             // Images / 音频 / rerank 只能打 OpenAI 系上游；Responses 无状态请求可经 hub 桥接到其他上游
-            if (path in OPENAI_ONLY_PATHS && upstream.id != "openai") {
+            if (path in OPENAI_ONLY_PATHS && upstream.id != "openai" && !(path in mediaPaths && channel.imageProtocol() != null)) {
                 val why = if (path == RESPONSES_PATH && ProtocolCodecs.formatOf(upstream.id) != null) responsesRejection else "does not serve $path"
                 if (why != null) {
                     lastError = "channel ${channel.id} (${channel.type}) $why"
@@ -276,7 +346,11 @@ class RelayEngine(
                 log.info("relay conversion rejected $lastError")
                 return@repeat
             }
-            val key = channelLogic.pickKey(channel.id)
+            val signing = path == VIDEO_PATH && channel.capabilities.split(',').any {
+                it.trim() in setOf(NativeVideo.KLING, NativeVideo.JIMENG)
+            }
+            val key = if (parent == null) channelLogic.pickKey(channel.id, signing) else table.ChannelKeyTable.get(parent.key)
+                ?.takeIf { it.channelId == channel.id && it.status == 1 }?.let { it.copy(apiKey = GatewayCrypto.open(it.apiKey)) }?.takeIf { '|' !in it.apiKey }
             if (key == null) { lastError = "channel ${channel.id} has no available key"; return@repeat }
 
             // T2：记录「已向上游发出」——崩溃后不可自动退款（可能已产生真实费用），由 worker TTL 转人工。
@@ -286,9 +360,39 @@ class RelayEngine(
                 lastError = "channel ${channel.id} has no configured cost for ${transform.rewritten.upstreamModel}"
                 return@repeat
             }
+            // 在每次选路后按真实采购价检查所有分档，跳过亏损、缺价和单位不匹配的路线。
+            val margin = runCatching {
+                PricingCheckLogic.tiered(checkNotNull(salePrice), basis.price, billingGroup.copy(ratio = ratio), channel, basis.discount, "1")
+            }.getOrNull()
+            val spec = meter?.kling
+            val validVideoPrice = runCatching {
+                when {
+                    spec != null -> {
+                        val purchase = PricingCalc.cost(Usage(), basis.price, basis.discount)
+                        val sale = PricingCalc.charge(Usage(), checkNotNull(salePrice), ratio)
+                        purchase > 0 && scaleBps(sale, spec.saleBps) >= scaleBps(purchase, spec.costBps)
+                    }
+                    meter?.videoTokens == true -> {
+                        val sale = PricingCalc.effectivePrice(checkNotNull(salePrice), ratio)
+                        val purchase = PricingCalc.effectivePrice(basis.price, basis.discount)
+                        listOf(sale,purchase).all { PricingCalc.parseMicro(it.outputPrice) > 0 && it.tiers.isNullOrEmpty() }
+                    }
+                    else -> true
+                }
+            }.getOrDefault(false)
+            if (!validVideoPrice || margin == null || margin.status == PricingCheckLogic.LOSS) {
+                lastError = "channel ${channel.id} invalid or below cost"
+                log.warn("relay blocked model=$requestModel group=$group detail=$lastError dimension=${margin?.dimension}")
+                return@repeat
+            }
             settlement?.let { st ->
-                val snap = pricingSnapshot(salePrice, basis.price, ratio, basis.discount, quote?.source)
-                settlementLogic.markUpstreamStarted(st.settlementId, channel.id, snap)
+                val base = pricingSnapshot(salePrice, basis.price, ratio, basis.discount, quote?.source)
+                val snap = meter?.snapshot(base) ?: base
+                val started = settlementLogic.markUpstreamStarted(st.settlementId, channel.id, snap, transform.rewritten.upstreamModel, transform.rewritten.stream)
+                if (started !is SettlementLogic.TransitionResult.Applied) {
+                    return respondError(ctx, inbound, 503, "reservation_expired", "reservation no longer active")
+                }
+                attempts++
                 settlement = st.copy(pricingSnapshot = snap)
             }
 
@@ -376,7 +480,7 @@ class RelayEngine(
         userId: Long, tokenId: Long,
     ): RelayTransform {
         // 同协议：模型映射 + 协议原生改写，响应恒等透传
-        if (inbound.id == upstream.id) {
+        if (inbound.id == upstream.id || (path in mediaPaths && channel.imageProtocol() != null)) {
             // Responses / Images 不认 stream_options（会 400）；Responses 的流本来就在终态事件里带 usage
             val rw = if (path in OPENAI_ONLY_PATHS) RequestRewriter.rewrite(rawBody, channel, injectStreamOptions = false)
                      else upstream.rewrite(rawBody, channel)
@@ -516,29 +620,86 @@ class RelayEngine(
         val betaHeaders = if (transform.inbound.id == upstream.id) {
             listOf("anthropic-beta", "OpenAI-Beta").mapNotNull { h -> ctx.request.header(h)?.let { h to it } }.toMap()
         } else emptyMap()
-        val upstreamUrl = channel.apiBase() + transform.upstreamPath
-        val upstreamBody = upstream.upstreamBody(rewritten.body, rewritten.upstreamModel, rewritten.stream)
+        val native = channel.imageProtocol()?.takeIf { path == IMAGES_PATH || path == EDIT_PATH }?.let {
+            NativeImageModel("relay", rewritten.upstreamModel, client, channel.apiBase(), it) { emptyMap() }
+        }
+        val asyncImage = native?.asynchronous(path == EDIT_PATH) == true
+        val upstreamUrl: String
+        val upstreamBody: String
+        try {
+            if (native != null) {
+                require(rewritten.upstreamModel.matches(Regex("[A-Za-z0-9_.:@-]+")))
+                val prefix = when (channel.type) {
+                    "vertex_gemini" -> transform.upstreamPath.substringBefore("/models/")
+                    "gemini" -> "/v1beta"
+                    else -> ""
+                }
+                upstreamUrl = channel.apiBase() + prefix + native.path(path == EDIT_PATH)
+                var mask: neton.ai.provider.GeneratedFile? = null
+                val inputs = if (path == EDIT_PATH) {
+                    val uploads = ctx.request.uploadFiles().all().toList()
+                    require(uploads.count { it.fieldName == "mask" } <= 1)
+                    uploads.singleOrNull { it.fieldName == "mask" }?.let {
+                        require(it.contentType == "image/png" && it.size > 0)
+                        mask = neton.ai.provider.GeneratedFile(it.bytes(),"image/png")
+                    }
+                    require(!ctx.request.form().contains("mask"))
+                    uploads.filterNot { it.fieldName == "mask" }.map { file ->
+                        require(file.fieldName in setOf("image","image[]") && file.contentType in setOf("image/jpeg","image/png","image/webp"))
+                        neton.ai.provider.GeneratedFile(file.bytes(),checkNotNull(file.contentType))
+                    }.also { require(it.size in 1..9) }
+                } else emptyList()
+                if (rewritten.upstreamModel.startsWith("imagen-") && inputs.isNotEmpty()) require(channel.type == "vertex_gemini")
+                upstreamBody = native.encode(nativeImageOptions(rewritten.body,inputs,mask)).toString()
+            } else {
+                upstreamUrl = channel.apiBase() + transform.upstreamPath
+                val controlled = controls?.apply(rewritten.body,channel.type,token.userId) ?: rewritten.body
+                val mapped = if (transform.upstreamPath.endsWith("/chat/completions")) channel.adaptChat(controlled) else controlled
+                upstreamBody = upstream.upstreamBody(mapped, rewritten.upstreamModel, rewritten.stream)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+          catch (_: IllegalArgumentException) {
+            releaseObserved()
+            respondError(ctx, transform.inbound, 400, "unsupported_parameters", "invalid provider parameters")
+            return RelayOutcome.PARTIAL
+        }
         // 托管上游（Bedrock / Vertex）的鉴权头依赖 url 与 body（签名 / 换 token），所以在 body 定型之后才算
         val authHeaders = try { upstream.requestHeaders(apiKey, "POST", upstreamUrl, upstreamBody, channel) } catch (e: IllegalArgumentException) {
             throw HttpClientException(HttpClientError.Http(401, e.message ?: "credential error", upstream.errorBody("authentication_error", e.message ?: "credential error")))
         }
-        val multipart = extras.bodyBytes
-        val request = if (multipart != null) {
+        val multipart = extras.bodyBytes.takeIf { native == null }
+        val parent = remix
+        val payload = if (path == VIDEO_PATH) Json.parseToJsonElement(rewritten.body).jsonObject else null
+        val protocol = if (payload == null) "openai" else videoProtocol(channel.capabilities,
+            listOf("image","input_reference","images","keyframes","reference_images").any { it in payload })
+        val request = if (parent != null) {
+            val prompt = checkNotNull(payload).getValue("prompt")
+            OpenAiVideoWire.request(upstreamUrl, HttpHeaders.from(authHeaders),
+                HttpClientBody.Json(kotlinx.serialization.json.buildJsonObject { put("prompt", prompt) }.toString()), parent.remote)
+        } else if (protocol != "openai") {
+            try {
+                val credential = if (protocol == "video_vertex") logic.protocol.vertex.VertexAuth.bearer(apiKey) else apiKey
+                VideoWire(protocol, meter?.kling?.version ?: rewritten.upstreamModel).submit(channel.apiBase(), credential, checkNotNull(payload))
+            } catch (_: IllegalArgumentException) {
+                releaseObserved()
+                respondError(ctx, transform.inbound, 400, "unsupported_video_parameters", "invalid video input")
+                return RelayOutcome.PARTIAL
+            }
+        } else if (multipart != null) {
             // multipart 原样转发：只把 model 字段换成映射后的上游名；Content-Type 必须是客户端那个（带 boundary）
             val boundary = logic.protocol.MultipartForm.boundary(extras.contentType)
             val bytes = if (boundary != null && rewritten.upstreamModel != rewritten.requestModel)
                 logic.protocol.MultipartForm.replaceField(multipart, boundary, "model", rewritten.upstreamModel) else multipart
-            HttpClientRequest(
-                method = HttpClientMethod.Post, url = upstreamUrl,
-                headers = HttpHeaders.from(authHeaders.filterKeys { !it.equals("Content-Type", ignoreCase = true) } + betaHeaders),
-                body = HttpClientBody.Bytes(bytes, extras.contentType ?: "multipart/form-data"),
-            )
-        } else HttpClientRequest(
-            method = HttpClientMethod.Post,
-            url = upstreamUrl,
-            headers = HttpHeaders.from(authHeaders + betaHeaders),
-            body = HttpClientBody.Json(upstreamBody),
-        )
+            val headers = HttpHeaders.from(authHeaders.filterKeys { !it.equals("Content-Type", ignoreCase = true) } + betaHeaders)
+            val body = HttpClientBody.Bytes(bytes, extras.contentType ?: "multipart/form-data")
+            if (path == VIDEO_PATH) OpenAiVideoWire.request(upstreamUrl, headers, body)
+            else HttpClientRequest(HttpClientMethod.Post, upstreamUrl, headers, body)
+        } else {
+            val headers = HttpHeaders.from(authHeaders + betaHeaders + if (asyncImage) mapOf("X-DashScope-Async" to "enable") else emptyMap())
+            val body = HttpClientBody.Json(upstreamBody)
+            if (path == VIDEO_PATH) OpenAiVideoWire.request(upstreamUrl, headers, body)
+            else HttpClientRequest(HttpClientMethod.Post, upstreamUrl, headers, body)
+        }
 
         if (extras.binaryResponse) {
             // 二进制响应（TTS）：非 2xx 由 stream() 抛带 body 的异常，外层按状态分类；2xx 收齐字节原样回
@@ -578,13 +739,86 @@ class RelayEngine(
                 respondRaw(ctx, res.statusCode, transform.errorBodyFor(res.body, res.statusCode))  // 同协议原样、跨协议改写（擦除 headers）
                 return RelayOutcome.PARTIAL  // 上游语义错误：终态，不当 Key 成功
             }
+            if (asyncImage) {
+                val sid = checkNotNull(settlement).settlementId
+                val tasks = MediaTasks(settlementLogic)
+                try {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        tasks.submitImage(sid,channel,keyId,res.body)
+                    }
+                } catch (_: IllegalArgumentException) {
+                    releaseObserved()
+                    respondError(ctx,transform.inbound,502,"invalid_image_submission","invalid or duplicate image task")
+                    return RelayOutcome.PARTIAL
+                }
+                ctx.response.header("Cache-Control","private, no-store")
+                ctx.response.header("Location","/v1/images/tasks/$sid")
+                val deferred = ctx.request.header("Prefer")?.split(',')?.any { it.trim().equals("respond-async",true) } == true
+                val result = if (deferred) null else kotlinx.coroutines.withTimeoutOrNull(25_000) {
+                    var item = checkNotNull(tasks.image(sid,token.userId,token.id,token.allowedModels))
+                    while (item.text("status") in setOf("queued","in_progress")) {
+                        kotlinx.coroutines.delay(3100)
+                        item = checkNotNull(tasks.image(sid,token.userId,token.id,token.allowedModels))
+                    }
+                    item
+                }
+                val body = result ?: checkNotNull(tasks.image(sid,token.userId,token.id,token.allowedModels,false))
+                val status = when (body.text("status")) {
+                    "completed" -> 200
+                    "queued","in_progress" -> if (HttpStatus.fromCode(202) != null) 202 else 200
+                    else -> 502
+                }
+                respondRaw(ctx,status,body.toString())
+                return if (status == 502) RelayOutcome.PARTIAL else RelayOutcome.SUCCESS
+            }
+            val responseBody = try {
+                when {
+                    native != null -> native.normalized(res.body)
+                    upstream === OllamaAdapter -> OllamaFrames().response(Json.parseToJsonElement(res.body).jsonObject, false).toString()
+                    path in operations -> res.body.also { decodeOperation(path,rewritten.body,it) }
+                    else -> res.body
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+              catch (_: Exception) {
+                releaseObserved()
+                respondError(ctx, transform.inbound, 502, "invalid_provider_response", "invalid upstream response")
+                return RelayOutcome.PARTIAL
+            }
             val ttfb = now() - startMs
-            val usage = upstream.extractUsage(res.body) ?: extras.requestUsage  // usage 从上游原生响应提取；没有就用请求侧估的
+            if (path in mediaPaths) {
+                val sid = checkNotNull(settlement).settlementId
+                val tasks = MediaTasks(settlementLogic)
+                val response = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    if (path == VIDEO_PATH) {
+                        try {
+                            tasks.submitted(sid, channel, keyId, responseBody, protocol, parent?.sid)
+                        } catch (_: IllegalArgumentException) {
+                            settlementLogic.markManualReview(sid, model.Settlement.UPSTREAM_STARTED, model.Settlement.ACTION_RELEASE, "invalid video submission")
+                            null
+                        }
+                    } else {
+                        val count = runCatching { imageCount(responseBody) }.getOrDefault(0)
+                        val current = checkNotNull(settlementLogic.bySid(sid))
+                        val usage = if (native != null) UsageExtractor.fromJson(responseBody) else upstream.extractUsage(responseBody)
+                        tasks.complete(current, checkNotNull(meter), count, usage)
+                        tasks.settle(sid)
+                        if (usage != null) rateLimiter.recordTokens(token.id, usage.promptTokens + usage.completionTokens, now())
+                        if (settlementLogic.bySid(sid)?.status != model.Settlement.FINALIZED) null else transform.transformResponseBody(responseBody)
+                    }
+                }
+                if (response == null) {
+                    respondError(ctx, transform.inbound, 502, "invalid_media_response", "invalid media response")
+                    return RelayOutcome.PARTIAL
+                }
+                respondRaw(ctx, 200, extras.nativeVideo?.let { NativeVideo.response(it, response) } ?: response)
+                return RelayOutcome.SUCCESS
+            }
+            val usage = upstream.extractUsage(responseBody) ?: extras.requestUsage  // usage 从上游原生响应提取；没有就用请求侧估的
             if (multipart != null) {
                 // 转写结果按上游的内容类型回（response_format=text 时是纯文本，不是 JSON）
-                respondRaw(ctx, 200, res.body, res.headers["Content-Type"] ?: res.headers["content-type"])
+                respondRaw(ctx, 200, responseBody, res.headers["Content-Type"] ?: res.headers["content-type"])
             } else {
-                val out = transform.transformResponseBody(res.body)  // body 按需转协议
+                val out = transform.transformResponseBody(responseBody)  // body 按需转协议
                 transform.signatureVault?.let { v -> runCatching { v.flush() }.onFailure { log.warn("signature vault flush failed: ${it.message}") } }
                 respondRaw(ctx, 200, out)
             }
@@ -783,18 +1017,13 @@ class RelayEngine(
         // 快照无效（损坏/字段缺失/数值非法）= 数据事故：账务不允许猜价。禁止回退实时价——那会
         // 重新制造「旧价预留、新价扣款」；保留预留资金转人工复核，并打高优先级告警。
         val snapped = snapshotPrice(s.pricingSnapshot)
-        if (snapped == null) {
-            log.error("CRITICAL settlement pricing snapshot invalid sid=${s.settlementId} " +
-                "model=${rewritten.requestModel} snapshot=${s.pricingSnapshot.take(200)}; " +
-                "holding reservation, routing to MANUAL_REVIEW (no live-price fallback)")
-            val r = settlementLogic.markManualReview(
-                settlementId = s.settlementId, from = bySettlementStatus(s.settlementId),
-                action = model.Settlement.ACTION_FINALIZE,
-                error = "pricing snapshot invalid: ${s.pricingSnapshot.take(200)}",
-            )
-            if (r !is SettlementLogic.TransitionResult.Applied &&
-                r !is SettlementLogic.TransitionResult.AlreadyDone
-            ) log.error("settlement manual-review transition failed sid=${s.settlementId} r=$r; worker TTL will catch it")
+        val amounts = snapped?.amounts(usage)
+        if (snapped == null || amounts == null) {
+            val reason = if (snapped == null) "pricing snapshot invalid" else "usage missing, invalid or unbillable"
+            log.error("CRITICAL settlement $reason sid=${s.settlementId} model=${rewritten.requestModel} holding reservation")
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                settlementLogic.markManualReview(s.settlementId, model.Settlement.UPSTREAM_STARTED, model.Settlement.ACTION_FINALIZE, reason)
+            }
             return
         }
         val effectiveUsage = usage ?: Usage()
@@ -803,15 +1032,12 @@ class RelayEngine(
         // 只对没显式给 status 的调用（非流式）生效：流式被截断时调用方明确传 partial，按次计价也不能洗白。
         val perRequest = snapped.sale.perRequestPrice != null
         val outcome = status ?: if (usage != null || perRequest) "ok" else "partial"
-        val terminal = usage != null || (status == null && perRequest)
+        val terminal = outcome == "ok"
         // 收入 = 售价轨 × 分组倍率；成本 = 官方价（成本轨）× 渠道折扣。四要素全部取自快照，
         // 结算时不重查任何定价表——改价、改折扣、改倍率只影响后续请求，不影响在途与重放。
         // 分档价格按本次实际的总输入 token 选档（售价轨与成本轨各自选）；单档价格原样
         val totalInput = PricingTiers.totalInput(effectiveUsage)
-        val saleTier = PricingTiers.tierIndex(snapped.sale, totalInput)
-        val charged = PricingCalc.charge(effectiveUsage, PricingTiers.select(snapped.sale, totalInput), snapped.ratio)
-        val cost = PricingCalc.cost(effectiveUsage, PricingTiers.select(snapped.official, totalInput), snapped.costDiscount)
-        // 毛利倒挂：发布闸门挡的是「配错价」，折扣 >1 的渠道与倍率 <1 的用户组仍可能压穿成本，必须可观测。
+        val (charged, cost, saleTier) = amounts
         if (cost > charged) {
             // 带上组与来源（V007）：同样是 ratio=3.0 倒挂，「谈判价配错了」与「标准价本身
             // 配错了」是两件完全不同的事，而此前这条告警只有倍率、区分不了。
@@ -835,7 +1061,7 @@ class RelayEngine(
                         channelId = channel.id,
                         upstreamModel = rewritten.upstreamModel,
                         ttfbMs = ttfbMs, latencyMs = now() - startMs,
-                        stream = rewritten.stream, usage = effectiveUsage,
+                        usage = effectiveUsage,
                     )
                 }.getOrElse { e ->
                     log.warn("settlement T3 attempt=${attempt + 1} failed sid=${s.settlementId}: ${e.message}")
@@ -880,10 +1106,6 @@ class RelayEngine(
     private suspend fun bySettlementStatus(sid: String): String =
         settlementLogic.bySid(sid)?.status ?: model.Settlement.RESERVED
 
-    private fun usageJson(u: Usage): String =
-        """{"prompt":${u.promptTokens},"completion":${u.completionTokens},""" +
-            """"cacheRead":${u.cacheReadTokens},"cacheWrite":${u.cacheWriteTokens},"promptIncludesCache":${u.promptIncludesCache}}"""
-
     /**
      * 双轨定价快照（V004 §7.1）：`sale` = 售价轨（收入），`cost` = 官方价（成本轨），
      * `ratio` = 分组倍率，`costDiscount` = 渠道折扣（选定/切换上游时并入，见 markUpstreamStarted）。
@@ -903,49 +1125,6 @@ class RelayEngine(
             """"cacheWrite":"${p.cacheWritePrice}","perRequest":${p.perRequestPrice},""" +
             """"tiers":${PricingTiers.normalize(p.tiers) ?: "null"}}"""
 
-    /** [snapshotPrice] 解析出的双轨快照四要素；缺一即视为快照损坏。 */
-    private data class SnapshotPricing(
-        val sale: ModelPrice, val ratio: String, val official: ModelPrice, val costDiscount: String,
-    )
-
-    /**
-     * 解析结算行存的定价快照（[pricingSnapshot] 的镜像，v2 双轨格式）。严格校验：JSON 非法、
-     * 任一轨字段缺失、数值越界一律返回 null——绝不用默认值静默补齐，损坏快照宁可转人工也不按猜的价扣钱。
-     */
-    private fun snapshotPrice(json: String): SnapshotPricing? = runCatching {
-        val o = Json.parseToJsonElement(json).jsonObject
-        fun track(key: String): ModelPrice? {
-            val t = o[key]?.jsonObject ?: return null
-            fun field(k: String): String? = t[k]?.jsonPrimitive?.contentOrNull
-                ?.takeIf { runCatching { PricingCalc.requirePrice(it) }.isSuccess }
-            val input = field("input") ?: return null
-            val output = field("output") ?: return null
-            val cacheRead = field("cacheRead") ?: return null
-            val cacheWrite = field("cacheWrite") ?: return null
-            // perRequest：JSON null（非按次计价）或非负整数才合法；缺失/非法一律视为快照损坏
-            val prPrim = t["perRequest"]?.jsonPrimitive ?: return null
-            val perRequest = if (prPrim is JsonNull) null
-                else prPrim.longOrNull?.takeIf { it >= 0 } ?: return null
-            // tiers：旧快照没有这个键（单档）；有就必须是合法分档，否则视为快照损坏
-            val tiers = t["tiers"]?.takeIf { it !is JsonNull }?.toString()
-                ?.let { raw -> runCatching { PricingTiers.normalize(raw) }.getOrNull() ?: return null }
-            return ModelPrice(
-                model = "",
-                inputPrice = input, outputPrice = output,
-                cacheReadPrice = cacheRead, cacheWritePrice = cacheWrite,
-                perRequestPrice = perRequest,
-                tiers = tiers,
-            )
-        }
-        fun ratioField(key: String): String? = o[key]?.jsonPrimitive?.contentOrNull
-            ?.takeIf { runCatching { PricingCalc.requireRatio(it) }.isSuccess }
-        val sale = track("sale") ?: return@runCatching null
-        val cost = track("cost") ?: return@runCatching null
-        val ratio = ratioField("ratio") ?: return@runCatching null
-        val costDiscount = ratioField("costDiscount") ?: return@runCatching null
-        SnapshotPricing(sale, ratio, cost, costDiscount)
-    }.getOrNull()
-
     /**
      * 请求指纹（V004 §3.2）：**长度前缀编码**后 SHA-256。
      * 不用分隔符拼接——`a|b` 与 `a` + `|b` 会得到相同原文，导致不同请求碰撞同一指纹。
@@ -958,7 +1137,7 @@ class RelayEngine(
             .mapNotNull { h -> ctx.request.header(h)?.let { "$h=$it" } }
             .sorted().joinToString(",")
         return neton.security.digest.Sha256.hex(
-            lp("POST") + lp(path) + lp(ct) + lp(canonical) + lp(rawBody)
+            lp("POST") + lp(path) + lp(ct) + lp(canonical) + lp(extras.bodyBytes?.let { neton.security.digest.Sha256.hex(it) } ?: rawBody)
         )
     }
 
@@ -1015,10 +1194,12 @@ class RelayEngine(
         val AUDIO_PATHS = setOf("/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/translations")
         /** 不产生输出 token 的端点：预扣只按输入上界算，不要求输出上限（否则没配默认上限的向量模型一律 400）。 */
         fun isNoOutputPath(path: String): Boolean =
-            path == "/v1/embeddings" || path == RERANK_PATH || path.startsWith("/v1/audio/")
-        val OPENAI_ONLY_PATHS = setOf(RESPONSES_PATH, IMAGES_PATH, RERANK_PATH) + AUDIO_PATHS
+            path == MODERATION || path == "/v1/embeddings" || path == RERANK_PATH || path.startsWith("/v1/audio/")
+        val OPENAI_ONLY_PATHS = operations + setOf(RESPONSES_PATH, IMAGES_PATH, EDIT_PATH, VIDEO_PATH, RERANK_PATH) + AUDIO_PATHS
         /** 渠道类型 → 上游协议适配器；null = 未知类型（渠道配置错了，不当路由候选）。 */
         fun adapterForChannel(type: String): ProtocolAdapter? = when (type) {
+            "ollama" -> OllamaAdapter
+            in vendors -> OpenAiAdapter
             "openai_compatible" -> OpenAiAdapter
             "azure_openai" -> AzureOpenAiAdapter
             "anthropic" -> AnthropicAdapter
@@ -1051,6 +1232,8 @@ class RelayEngine(
 
     fun upstreamPathFor(upstream: ProtocolAdapter, channel: Channel, inboundPath: String, upstreamModel: String, stream: Boolean): String =
         when {
+            upstream === OllamaAdapter -> "/api/chat"
+            channel.type in vendors && inboundPath.startsWith("/v1/") -> vendors.getValue(channel.type).chatBase + inboundPath.removePrefix("/v1")
             upstream === AzureOpenAiAdapter -> AzureOpenAiAdapter.path(inboundPath, upstreamModel, channel.apiVersion)
             upstream.upstreamPath(inboundPath, channel, upstreamModel, stream) != null -> upstream.upstreamPath(inboundPath, channel, upstreamModel, stream)!!
             upstream.id == "anthropic" -> "/v1/messages"

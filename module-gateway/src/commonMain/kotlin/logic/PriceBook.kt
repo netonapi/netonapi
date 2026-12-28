@@ -194,7 +194,7 @@ object PriceBook {
     }
 
     /** 实付单价：售价轨各项 × 倍率。与扣费（[PricingCalc.charge]）用同一个函数，展示的单价就是扣费的单价。 */
-    fun effective(q: Quote): ModelPrice = PricingCalc.scaledPrice(q.sale, q.ratio)
+    fun effective(q: Quote): ModelPrice = PricingCalc.effectivePrice(q.sale, q.ratio)
 
     /**
      * 相当于官方价的折扣（展示用，万分位）：输出价（没有输出价时用输入价；按次计价用按次价）的实付 / 官方。

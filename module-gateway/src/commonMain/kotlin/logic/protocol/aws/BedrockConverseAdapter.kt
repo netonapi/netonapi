@@ -43,7 +43,7 @@ object BedrockConverseAdapter : ProtocolAdapter {
     override fun extractUsage(responseBody: String): Usage? {
         val u = runCatching { json.parseToJsonElement(responseBody).jsonObject["usage"] as? JsonObject }.getOrNull() ?: return null
         fun n(k: String) = (u[k] as? JsonPrimitive)?.intOrNull ?: 0
-        return Usage(n("inputTokens"), n("outputTokens"), n("cacheReadInputTokens"), n("cacheWriteInputTokens"))
+        return Usage(n("inputTokens"), n("outputTokens"), n("cacheReadInputTokens"), n("cacheWriteInputTokens"), promptIncludesCache = false)
     }
 
     /** 喂入 event-stream 解出的 SSE 文本；用量与终止状态由 neton-ai 的流解码器判定。 */
@@ -56,7 +56,7 @@ object BedrockConverseAdapter : ProtocolAdapter {
             if (!u.hasAnyCount) return null
             val read = u.cacheReadTokens ?: 0
             val write = u.cacheWriteTokens ?: 0
-            return Usage(((u.inputTokens ?: 0) - read - write).toInt().coerceAtLeast(0), (u.outputTokens ?: 0).toInt(), read.toInt(), write.toInt())
+            return Usage(((u.inputTokens ?: 0) - read - write).toInt().coerceAtLeast(0), (u.outputTokens ?: 0).toInt(), read.toInt(), write.toInt(), promptIncludesCache = false)
         }
     }
 

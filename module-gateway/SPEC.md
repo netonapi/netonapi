@@ -32,8 +32,8 @@
 ## 模块边界
 
 - member：userId 的来源（会员体系）；本模块不管注册登录
-- payment：持有 `pay_consumption_accounts` 和 `pay_consumption_transactions`，负责余额、预留和资金流水。网关保留请求日志、令牌预算、计量、定价和结算状态。网关充值订单将实付金额换算后，通过支付模块的余额服务入账。
-- 后台在「支付中心 → 用户余额」查询用户并处理手动入账、赠送、撤回及流水。
+- finance：持有 `finance_consumption_accounts` 和 `finance_consumption_transactions`，负责余额、预留和资金流水。网关保留请求日志、令牌预算、计量、定价和结算状态。网关充值订单将实付金额换算后，通过支付模块的余额服务入账。
+- 后台在「财务中心 → 用户余额」查询用户并处理手动入账、赠送、撤回及流水。
 - M1b（中转引擎）消费的接口：`TokenLogic.verify(plaintext)`、`ChannelLogic.pickKey(channelId)`、
   `QuotaLogic.consume(userId, amount, ref)`、`UsageLogTable.insert`
 
@@ -170,7 +170,7 @@
   并发首请求不再撞消费账户唯一索引 抛错丢账（harness S7：20 并发首建 → 账户唯一、无 500 崩溃）。
   两条自增 + 首建 raw SQL 均 PostgreSQL 专用，MySQL 侧需经真实 harness 验证命名参数/affected rows/事务回读/并发结果后方可宣布兼容。
 - **溢出保护**：数据库的 BIGINT 运算溢出时回滚整笔记账。手动操作的余额溢出返回金额错误。
-- **ref 唯一约束（V003，部分成立）**：`pay_consumption_transactions.ref` 部分唯一索引（WHERE ref IS NOT NULL）+ debitInTx
+- **ref 唯一约束（V003，部分成立）**：`finance_consumption_transactions.ref` 部分唯一索引（WHERE ref IS NOT NULL）+ debitInTx
   `ON CONFLICT (ref) ... DO NOTHING`；建索引前 DO 块校验存量无重复 ref。**⚠️ 但这不构成请求级幂等**（见下"未闭环 P0"）。
 - **429 渠道 cooldown（V003，已落地，待改进）**：429 把渠道 `cooldown_until` 抬到 now+30s（GREATEST），冷却期内
   RelayRouter.candidates 排除该渠道（harness S10）。**待改进（Codex P1）**：应优先冷却具体 Key 而非整个多 Key 渠道；

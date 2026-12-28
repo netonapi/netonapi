@@ -1,6 +1,11 @@
 package controller.gateway
 
 import logic.ChannelLogic
+import neton.core.annotations.Get
+import neton.core.annotations.PathVariable
+import neton.core.http.HttpStatus
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import logic.QuotaLogic
 import logic.RateLimiter
 import logic.SettlementLogic
@@ -29,13 +34,21 @@ class RelayController(
     private val settlementLogic: SettlementLogic,
     private val rateLimiter: RateLimiter,
 ) {
-    private val engine by lazy { RelayEngine(log, channelLogic, tokenLogic, quotaLogic, settlementLogic, rateLimiter) }
+    private val engine get() = RelayEngine(log, channelLogic, tokenLogic, quotaLogic, settlementLogic, rateLimiter)
 
     @Post("/chat/completions")
     suspend fun chatCompletions(ctx: HttpContext, identity: Identity) =
         relay(ctx, identity, OpenAiAdapter, "/v1/chat/completions")
 
     /** OpenAI Responses API：同协议透传到 OpenAI 兼容 / Azure 上游；其它类型渠道不参与路由。 */
+    @Post("/responses/compact")
+    suspend fun compact(ctx: HttpContext, identity: Identity) =
+        relay(ctx, identity, OpenAiAdapter, logic.COMPACT)
+
+    @Post("/moderations")
+    suspend fun moderate(ctx: HttpContext, identity: Identity) =
+        relay(ctx, identity, OpenAiAdapter, logic.MODERATION)
+
     @Post("/responses")
     suspend fun responses(ctx: HttpContext, identity: Identity) =
         relay(ctx, identity, OpenAiAdapter, "/v1/responses")
@@ -44,6 +57,75 @@ class RelayController(
     @Post("/images/generations")
     suspend fun images(ctx: HttpContext, identity: Identity) =
         relay(ctx, identity, OpenAiAdapter, "/v1/images/generations")
+
+    @Post("/images/edits")
+    suspend fun edits(ctx: HttpContext, identity: Identity) = relayMultipart(ctx, identity, logic.EDIT_PATH)
+
+    @Get("/images/tasks/{id}")
+    suspend fun imageTask(@PathVariable id: String, ctx: HttpContext, identity: Identity) =
+        videoAction(id, ctx, identity, image = true)
+
+    @Post("/videos")
+    suspend fun videos(ctx: HttpContext, identity: Identity) {
+        if (logic.protocol.MultipartForm.boundary(ctx.request.contentType) != null)
+            relayMultipart(ctx, identity, logic.VIDEO_PATH)
+        else relay(ctx, identity, OpenAiAdapter, logic.VIDEO_PATH)
+    }
+
+    @Post("/videos/{id}/remix")
+    suspend fun remix(@PathVariable id: String, ctx: HttpContext, identity: Identity) =
+        relay(ctx, identity, OpenAiAdapter, logic.VIDEO_PATH, extras = RelayEngine.RelayExtras(remixId = id))
+
+    @Post("/video/generations")
+    suspend fun generations(ctx: HttpContext, identity: Identity) = videos(ctx, identity)
+
+    @Get("/video/generations/{id}")
+    suspend fun generation(@PathVariable id: String, ctx: HttpContext, identity: Identity) = videoAction(id, ctx, identity)
+
+    @Get("/videos/{id}")
+    suspend fun video(@PathVariable id: String, ctx: HttpContext, identity: Identity) =
+        videoAction(id, ctx, identity)
+
+    @Post("/videos/{id}/cancel")
+    suspend fun cancelVideo(@PathVariable id: String, ctx: HttpContext, identity: Identity) =
+        videoAction(id, ctx, identity, cancel = true)
+
+    @Get("/videos/{id}/content")
+    suspend fun content(@PathVariable id: String, ctx: HttpContext, identity: Identity) =
+        videoAction(id, ctx, identity, content = true)
+
+    internal suspend fun videoAction(id: String, ctx: HttpContext, identity: Identity,
+                                    cancel: Boolean = false, content: Boolean = false, nativeProtocol: String? = null, image: Boolean = false) {
+        suspend fun fail(status: HttpStatus, message: String) {
+            ctx.response.status = status
+            ctx.response.json(OpenAiAdapter.errorBody("video_error", message))
+        }
+        val token = (identity as? GatewayTokenIdentity)?.let { tokenLogic.get(it.tokenId) }
+        if (token == null || token.status != 1 || token.userId.toString() != identity.id ||
+            (token.allowedIps.isNotBlank() && !logic.NetGuard.ipAllowed(token.allowedIps, ctx.request.clientAddress)))
+            return fail(HttpStatus.FORBIDDEN, "access denied")
+        if (rateLimiter.acquire(token.id, token.rpmLimit, token.tpmLimit, token.concurrencyLimit,
+                kotlin.time.Clock.System.now().toEpochMilliseconds()) != RateLimiter.Decision.ALLOWED)
+            return fail(HttpStatus.TOO_MANY_REQUESTS, "rate limit exceeded")
+        try {
+            if (image) {
+                val result = logic.MediaTasks(settlementLogic).image(id,token.userId,token.id,token.allowedModels)
+                    ?: return fail(HttpStatus.NOT_FOUND,"image task unavailable")
+                ctx.response.header("Cache-Control","private, no-store")
+                ctx.response.json(result.toString())
+                return
+            }
+            val body = logic.MediaTasks(settlementLogic).read(id, token.userId, token.id, cancel, if (content) ctx else null, token.allowedModels, nativeProtocol)
+                ?: return fail(HttpStatus.NOT_FOUND, "video unavailable")
+            if (!content) ctx.response.json(body)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+          catch (e: Exception) {
+            if (content) throw e
+            fail(HttpStatus.BAD_GATEWAY, "video operation unavailable")
+        } finally {
+            rateLimiter.release(token.id, token.concurrencyLimit)
+        }
+    }
 
     /** 重排序：同协议透传到 OpenAI 兼容上游；渠道要声明 rerank 能力。 */
     @Post("/rerank")
@@ -82,7 +164,45 @@ class RelayController(
         val bytes = ctx.request.body()
         val model = logic.protocol.MultipartForm.field(bytes, boundary, "model")?.trim() ?: ""
         // 路由与计费只需要 model；真正发给上游的是原始字节
-        val synthetic = """{"model":${kotlinx.serialization.json.JsonPrimitive(model)}}"""
+        val form = if (path in logic.mediaPaths) ctx.request.form() else null
+        val files = if (form != null) ctx.request.uploadFiles() else null
+        val fields = listOf("model", "n", "size", "seconds", "stream", "prompt", "aspect_ratio", "image", "input_reference") +
+            if (path == logic.EDIT_PATH) listOf("provider_options","parameters","quality","output_format","seed","negative_prompt","function","strength","watermark","prompt_extend","thinking_mode") else emptyList()
+        val arrays = listOf("images", "keyframes", "reference_images")
+        val video = path == logic.VIDEO_PATH
+        val uploads = if (video) files!!.all().toList() else emptyList()
+        val fileField = uploads.firstOrNull()?.fieldName
+        val sources = if (video) (arrays + listOf("input_reference","image")).filter { form!!.contains(it) } else emptyList()
+        if (form != null && (fields.any { form.getAll(it).size > 1 } ||
+                files!!.all().any { it.fieldName in listOf("model", "seconds", "n", "size", "stream") } ||
+                sources.size + (if (fileField == null) 0 else 1) > 1 ||
+                uploads.size > 9 || (fileField == "input_reference" && uploads.size > 1) ||
+                uploads.any { it.fieldName != fileField || it.fieldName !in arrays + "input_reference" ||
+                    it.contentType !in setOf("image/png","image/jpeg","image/webp") || it.size == 0L })) {
+            ctx.response.status = HttpStatus.BAD_REQUEST
+            ctx.response.json(OpenAiAdapter.errorBody("invalid_request_error", "invalid or duplicate media parts"))
+            return
+        }
+        val inline = uploads.map { "data:${it.contentType};base64," + kotlin.io.encoding.Base64.encode(it.bytes()) }
+        val synthetic = buildJsonObject {
+            put("model", model)
+            if (path in logic.mediaPaths) {
+                if (fileField == "input_reference") put(fileField, inline.single())
+                if (video) for (name in arrays) {
+                    val entries = if (fileField == name) inline else form!!.getAll(name).orEmpty()
+                    if (entries.isNotEmpty()) put(name, kotlinx.serialization.json.JsonArray(entries.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                }
+                for (field in fields.drop(1)) {
+                    if (path == logic.EDIT_PATH && field in listOf("image","input_reference")) continue
+                    logic.protocol.MultipartForm.field(bytes, boundary, field)?.let { value ->
+                        if (path == logic.EDIT_PATH && field in setOf("strength","watermark","prompt_extend","thinking_mode")) {
+                            val parsed = runCatching { kotlinx.serialization.json.Json.parseToJsonElement(value) }.getOrNull()
+                            put(field,parsed ?: kotlinx.serialization.json.JsonPrimitive(value))
+                        } else put(field,value)
+                    }
+                }
+            }
+        }.toString()
         relay(ctx, identity, OpenAiAdapter, path, rawBody = synthetic,
             extras = RelayEngine.RelayExtras(bodyBytes = bytes, contentType = contentType))
     }
@@ -95,7 +215,7 @@ class RelayController(
     suspend fun messages(ctx: HttpContext, identity: Identity) =
         relay(ctx, identity, AnthropicAdapter, "/v1/messages")
 
-    private suspend fun relay(
+    internal suspend fun relay(
         ctx: HttpContext, identity: Identity, inbound: ProtocolAdapter, path: String,
         rawBody: String? = null, extras: RelayEngine.RelayExtras = RelayEngine.RelayExtras(),
     ) {

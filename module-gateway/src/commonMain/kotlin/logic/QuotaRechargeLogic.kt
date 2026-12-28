@@ -194,7 +194,7 @@ class QuotaRechargeLogic(private val log: Logger, private val quotaLogic: QuotaL
 
     /** μUSD / 法币最小单位。没配 = 充值不可用，不是「那就按 1:1 发」（下单入口已先挡掉，见 RechargeController）。 */
     private fun quotaPerPriceUnit(): Long = configuredRate() ?: error(
-        "quota recharge is not configured: set $ENV_QUOTA_PER_PRICE_UNIT (μUSD granted per unit of pay_orders.price)",
+        "quota recharge is not configured: set $ENV_QUOTA_PER_PRICE_UNIT (μUSD granted per unit of finance_orders.price)",
     )
 
     /** Long 乘法在 Kotlin 里溢出是静默回绕的 —— 钱上不允许。 */
@@ -230,7 +230,7 @@ class QuotaRechargeLogic(private val log: Logger, private val quotaLogic: QuotaL
             return (amountMicro / orderPrice) * refundPrice + (amountMicro % orderPrice) * refundPrice / orderPrice
         }
 
-        /** μUSD / 法币最小单位（与 payment 的 pay_orders.price 同单位）。 */
+        /** μUSD / 法币最小单位（与 payment 的 finance_orders.price 同单位）。 */
         const val ENV_QUOTA_PER_PRICE_UNIT = "NETONAPI_QUOTA_PER_PRICE_UNIT"
 
         /**

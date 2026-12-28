@@ -87,23 +87,27 @@ object SalePricing {
     /**
      * 发布闸门（毛利底线）：售价任一维度低于「官方成本 × 毛利下限倍率」→ 拒绝发布。
      *
-     * 实际成本 = 官方价 × 渠道折扣；折扣 ≤1 时官方价即成本上界，故此闸门是保守下界。
-     * 折扣 >1 的渠道（转售加价）与倍率 <1 的用户组会把毛利压穿，由运行时 margin inversion
-     * 告警兜底（见 RelayEngine.bill）——闸门挡的是「配错价」，不是「经营策略」。
+     * 渠道折扣、协议价、分组倍率在选择每条实际路由时再次检查。
      */
     fun requireMargin(price: ModelPrice, markup: String = markup(), floor: String = minMargin()) {
-        val sale = resolve(price, markup)
-        fun check(saleMicro: Long, officialMicro: Long, field: String) {
-            if (saleMicro < scaleMicro(officialMicro, floor))
-                rejectField(field, GatewayErrorCodes.SALE_PRICE_BELOW_COST_FLOOR)
+        val resolved = resolve(price, markup)
+        val points = PricingTiers.parse(price.tiers)?.map { it.maxPromptTokens ?: Long.MAX_VALUE } ?: listOf(0L)
+        for (point in points) {
+            val sale = PricingCalc.effectivePrice(PricingTiers.select(resolved, point), "1")
+            val limit = PricingCalc.effectivePrice(PricingTiers.select(price, point), floor)
+            fun check(actual: Long?, minimum: Long?, field: String) {
+                if (actual == null || minimum == null || actual < minimum)
+                    rejectField("saleOverride.$field", GatewayErrorCodes.SALE_PRICE_BELOW_COST_FLOOR)
+            }
+            if (sale.perRequestPrice != null || limit.perRequestPrice != null) {
+                check(sale.perRequestPrice, limit.perRequestPrice, "perRequest")
+                continue
+            }
+            check(PricingCalc.parseMicro(sale.inputPrice), PricingCalc.parseMicro(limit.inputPrice), "input")
+            check(PricingCalc.parseMicro(sale.outputPrice), PricingCalc.parseMicro(limit.outputPrice), "output")
+            check(PricingCalc.parseMicro(sale.cacheReadPrice), PricingCalc.parseMicro(limit.cacheReadPrice), "cacheRead")
+            check(PricingCalc.parseMicro(sale.cacheWritePrice), PricingCalc.parseMicro(limit.cacheWritePrice), "cacheWrite")
         }
-        check(PricingCalc.parseMicro(sale.inputPrice), PricingCalc.parseMicro(price.inputPrice), "saleOverride.input")
-        check(PricingCalc.parseMicro(sale.outputPrice), PricingCalc.parseMicro(price.outputPrice), "saleOverride.output")
-        check(PricingCalc.parseMicro(sale.cacheReadPrice), PricingCalc.parseMicro(price.cacheReadPrice), "saleOverride.cacheRead")
-        check(PricingCalc.parseMicro(sale.cacheWritePrice), PricingCalc.parseMicro(price.cacheWritePrice), "saleOverride.cacheWrite")
-        val sp = sale.perRequestPrice
-        val op = price.perRequestPrice
-        if (sp != null && op != null) check(sp, op, "saleOverride.perRequest")
     }
 
     /** `saleOverride.markup`：本模型的加价率；没设返回 null（跟随全站）。非法直接拒绝。 */

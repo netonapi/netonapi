@@ -14,6 +14,8 @@ import neton.core.http.ValidationException
  * `{"error":{"message":…,"type":…}}`，那是协议契约，不走这里。
  */
 object GatewayErrorCodes {
+    const val SETTLEMENT_REVIEW_INVALID = "SETTLEMENT_REVIEW_INVALID"
+    const val SETTLEMENT_REVIEW_CONFLICT = "SETTLEMENT_REVIEW_CONFLICT"
     // ── 渠道 ──
     /** 渠道不存在。 */
     const val CHANNEL_NOT_FOUND = "CHANNEL_NOT_FOUND"

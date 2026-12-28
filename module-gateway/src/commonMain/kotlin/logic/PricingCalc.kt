@@ -117,7 +117,8 @@ object PricingCalc {
     /** tokens × (μUSD/1M tokens) / 1M，向上取整（tokens>0 时至少 1μUSD 由价格决定，不强加下限）。 */
     fun tokenCost(tokens: Int, priceMicroPer1M: Long): Long {
         if (tokens <= 0 || priceMicroPer1M <= 0) return 0
-        return (mulExact(tokens.toLong(), priceMicroPer1M) + 999_999) / 1_000_000
+        val product = mulExact(tokens.toLong(), priceMicroPer1M)
+        return product / 1_000_000 + if (product % 1_000_000 == 0L) 0 else 1
     }
 
     private fun rawAmount(usage: Usage, price: ModelPrice): Long {
@@ -126,8 +127,8 @@ object PricingCalc {
         val freshInput = if (usage.promptIncludesCache) usage.promptTokens - cacheRead else usage.promptTokens
         val input = parseMicro(price.inputPrice)
         return tokenCost(freshInput, input) +
-            tokenCost(cacheRead, cacheOrInput(price.cacheReadPrice, input)) +
-            tokenCost(usage.cacheWriteTokens, cacheOrInput(price.cacheWritePrice, input)) +
+            tokenCost(cacheRead, parseMicro(price.cacheReadPrice)) +
+            tokenCost(usage.cacheWriteTokens, parseMicro(price.cacheWritePrice)) +
             tokenCost(usage.completionTokens, parseMicro(price.outputPrice))
     }
 
@@ -135,8 +136,13 @@ object PricingCalc {
      * 缓存价为 0 = 价源没给（不是「缓存免费」）：按输入价计。否则上游真按缓存价收我们的钱，我们却把缓存命中白送给用户。
      * 真不支持缓存的模型缓存 token 本来就是 0，不受影响。
      */
-    private fun cacheOrInput(cachePrice: String, inputMicro: Long): Long =
-        parseMicro(cachePrice).takeIf { it > 0 } ?: inputMicro
+    fun effectivePrice(price: ModelPrice, ratio: String): ModelPrice {
+        fun cache(v: String) = if (parseMicro(v) == 0L) price.inputPrice else v
+        return scaledPrice(price.copy(
+            cacheReadPrice = cache(price.cacheReadPrice),
+            cacheWritePrice = cache(price.cacheWritePrice),
+        ), ratio)
+    }
 
     /**
      * 实付单价：售价各项 × 倍率（分组倍率 / 官方价折扣），截断到 μUSD/1M 精度。
@@ -158,9 +164,9 @@ object PricingCalc {
      * 先乘倍率再取整：价目表上的单价 × tokens 就是账单上的数，客户可以逐笔对得上。
      */
     fun charge(usage: Usage, price: ModelPrice, groupRatio: String): Long =
-        rawAmount(usage, scaledPrice(price, groupRatio))
+        rawAmount(usage, effectivePrice(price, groupRatio))
 
     /** 成本：官方价 × 渠道折扣。 */
     fun cost(usage: Usage, price: ModelPrice, costDiscount: String): Long =
-        mulExact(rawAmount(usage, price), parseRatio(costDiscount).toLong()) / 10_000
+        rawAmount(usage, effectivePrice(price, costDiscount))
 }

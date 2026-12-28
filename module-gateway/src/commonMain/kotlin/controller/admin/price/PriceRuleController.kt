@@ -67,7 +67,7 @@ data class PriceRulePreviewVO(
     val worst: PricingCombo? = null,
     /** 最差的若干组合 */
     val combos: List<PricingCombo> = emptyList(),
-    /** 核算用的计费分组（用户规则 = 他的 Key 所在分组） */
+    /** 核算用的计费分组（用户规则 = 现有 Key、默认组和可自选组） */
     val groups: List<String> = emptyList(),
 )
 
@@ -182,11 +182,12 @@ class PriceRuleController(private val pricingCheckLogic: PricingCheckLogic) {
         return t
     }
 
-    /** 核算毛利用的分组：分组规则 = 这个分组；用户规则 = 他的 Key 所在分组。 */
+    /** 核算毛利用的分组：分组规则 = 这个分组；用户规则 = 现有 Key、默认组和可自选组。 */
     private suspend fun groupsFor(type: String, subjectId: String): List<GatewayGroup> {
         val all = GatewayGroupTable.findAll().associateBy { it.code }
         val codes = if (type == PriceBook.SUBJECT_GROUP) listOf(subjectId)
-            else subjectId.toLongOrNull()?.let { PricebookView.groupsOf(it) }.orEmpty()
+            else (subjectId.toLongOrNull()?.let { PricebookView.groupsOf(it) }.orEmpty() +
+                logic.BillingGroupResolver.DEFAULT_CODE + all.values.filter { it.selectable == 1 }.map { it.code }).distinct()
         return codes.mapNotNull { all[it] }
     }
 
@@ -233,12 +234,16 @@ class PriceRuleController(private val pricingCheckLogic: PricingCheckLogic) {
         for (g in groups) {
             val q = PriceBook.quote(official, g, rule, PriceBook.SOURCE_GROUP, markup)
             if (shown == null) shown = q
-            combos += pricingCheckLogic.combosFor(q, setOf(g.code))
+            combos += try {
+                pricingCheckLogic.combosFor(q, setOf(g.code))
+            } catch (e: IllegalArgumentException) {
+                rejectField("prices", GatewayErrorCodes.PRICE_RULE_PRICES_INVALID)
+            }
         }
         val q = shown ?: PriceBook.quote(
             official, GatewayGroup(code = logic.BillingGroupResolver.DEFAULT_CODE, name = "", ratio = "1"), rule, PriceBook.SOURCE_GROUP, markup,
         )
-        val sorted = combos.sortedWith(compareBy<PricingCombo> { it.marginBp }.thenBy { it.revenue - it.cost })
+        val sorted = combos.sortedWith(PricingCheckLogic.worstFirst)
         val worst = sorted.firstOrNull()
         val status = when {
             worst == null -> STATUS_UNSERVED

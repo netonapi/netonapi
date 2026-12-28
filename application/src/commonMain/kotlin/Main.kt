@@ -123,13 +123,13 @@ fun main(args: Array<String>) {
         val rechargeOrders = PayRechargeOrderBridge()
         bind(RechargeOrderPort::class, rechargeOrders)
 
-        // ====== 支付回调地址（module-payment 的 hook 由装配层给）======
+        // ====== 支付回调地址（module-finance 的 hook 由装配层给）======
         // 部署在哪个域名下是**部署事实**，payment 模块无从知道，所以它把 notifyUrlOf / returnUrlOf
-        // 留成默认空串，等装配层经 PayCallbackHooks 填。不绑的话 PaymentRuntimeBootstrap 回落到两个 hook 全空：
+        // 留成默认空串，等装配层经 PayCallbackHooks 填。不绑的话 FinanceRuntimeBootstrap 回落到两个 hook 全空：
         // 下单照样成功、支付照样到账（PayOrderReconcileJob 每十分钟查一次单兜底），
         // 只是渠道永不回调，而且用户付完停在渠道自己的页面上回不来。
         //
-        // 必须在 bind 阶段就位：PaymentRuntimeBootstrap 在模块初始化（Neton.kt:320）里用 getOrNull
+        // 必须在 bind 阶段就位：FinanceRuntimeBootstrap 在模块初始化（Neton.kt:320）里用 getOrNull
         // 把 hook **读走一次**，晚一步就永远是 null（与下面邀请奖励注册表同一条时序）。
         // 两个值声明在这里而不是更靠后的 bind 区，是因为 onStart 要拿它们记日志 ——
         // lambda 捕获不到在它之后才声明的局部变量。

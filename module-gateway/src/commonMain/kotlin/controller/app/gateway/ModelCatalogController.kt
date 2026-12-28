@@ -39,15 +39,18 @@ data class PublicModelVO(
  * 直接取并集会把 Claude、GPT 也标成「向量」。按模型名判断它是哪一类，再与渠道能力取交集。
  */
 internal fun modelCapabilities(model: String, channelCaps: Set<String>): List<String> {
+    val explicit = channelCaps.intersect(setOf("compact","moderation","thinking","cache"))
+    if (explicit.isNotEmpty()) return channelCaps.filterNot { it.startsWith("video_") }.sorted()
     val m = model.lowercase()
     val kind = when {
         "embedding" in m || m.startsWith("embed") -> "embeddings"
         "rerank" in m -> "rerank"
+        listOf("sora", "video", "veo", "seedance", "kling", "vidu", "hailuo", "jimeng").any { it in m } -> "videos"
         "image" in m || "dall-e" in m -> "images"
         "tts" in m || "whisper" in m || "transcribe" in m -> "audio"
         else -> "chat"
     }
-    return if (kind in channelCaps) listOf(kind) else channelCaps.filter { it == "chat" }.ifEmpty { channelCaps.sorted() }
+    return if (kind in channelCaps) listOf(kind) else channelCaps.filter { it == "chat" }.ifEmpty { channelCaps.filterNot { it.startsWith("video_") }.sorted() }
 }
 
 @Controller("/gateway/model")
@@ -60,9 +63,9 @@ class ModelCatalogController(private val channelLogic: ChannelLogic) {
         // 能力取承载渠道的并集：能力路由生效后，模型能被哪个端点调也是用户要知道的事实。
         val capsByModel = mutableMapOf<String, MutableSet<String>>()
         channelLogic.listEnabled().forEach { ch ->
-            val caps = ch.capabilities.split(',').map { it.trim() }.filter { it.isNotEmpty() }
             ch.models.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { m ->
-                capsByModel.getOrPut(m) { mutableSetOf() }.addAll(caps)
+                val caps = logic.RelayRouter.capabilities(ch, m)
+                if (caps.isNotEmpty()) capsByModel.getOrPut(m) { mutableSetOf() }.addAll(caps)
             }
         }
         val servable = capsByModel.keys

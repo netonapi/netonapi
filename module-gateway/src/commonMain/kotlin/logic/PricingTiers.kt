@@ -75,8 +75,13 @@ object PricingTiers {
     /** 最贵的一档（输入 + 输出价之和最大）：预留时还不知道实际输入多长，按它估上界。 */
     fun mostExpensive(price: ModelPrice): ModelPrice {
         val tiers = parse(price.tiers) ?: return price
-        val top = tiers.maxBy { PricingCalc.parseMicro(it.input) + PricingCalc.parseMicro(it.output) }
-        return apply(price, top)
+        val rows = tiers.map { PricingCalc.effectivePrice(apply(price, it), "1") }
+        fun max(field: (ModelPrice) -> String) = rows.map(field).maxBy(PricingCalc::parseMicro)
+        return price.copy(
+            inputPrice = max { it.inputPrice }, outputPrice = max { it.outputPrice },
+            cacheReadPrice = max { it.cacheReadPrice }, cacheWritePrice = max { it.cacheWritePrice },
+            tiers = null,
+        )
     }
 
     /** 总输入 token = 新输入 + 缓存读 + 缓存写；prompt 是否已含缓存读看 [Usage.promptIncludesCache]（Anthropic 不含）。 */

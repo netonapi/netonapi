@@ -50,3 +50,18 @@ class CapabilityVerifyJob(private val log: Logger, private val ctx: NetonContext
         log.info("gateway.capability.verify gemini_signature_bypass targets=$n")
     }
 }
+
+/** 每分钟捞取到期结算。多实例依靠行锁、租约与状态条件防止重复入账。 */
+@Job(id = "gateway-settlement-recovery", cron = "* * * * *", lockTtlMs = 55_000)
+class SettlementRecoveryJob(private val log: Logger, private val ctx: NetonContext) : JobExecutor {
+    override suspend fun run(context: JobContext) {
+        val worker = checkNotNull(ctx.getOrNull(logic.SettlementWorker::class))
+        val result = worker.tick()
+        neton.database.dbContext().execute(
+            "INSERT INTO gateway_settlement_recovery(id,last_scan_at) VALUES (1,:now) " +
+                "ON CONFLICT(id) DO UPDATE SET last_scan_at = GREATEST(gateway_settlement_recovery.last_scan_at, excluded.last_scan_at)",
+            mapOf("now" to kotlin.time.Clock.System.now().toEpochMilliseconds()),
+        )
+        if (result.claimed > 0) log.info("gateway.settlement.recovery $result")
+    }
+}

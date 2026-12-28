@@ -1,5 +1,7 @@
 package logic
 
+import finance.billing.ConsumptionBalanceLogic
+
 import dto.PageResponse
 import model.ConsumptionAccount
 import model.QuotaTransaction

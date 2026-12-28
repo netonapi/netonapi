@@ -211,7 +211,7 @@ platform:charge-record:delete
 2. **菜单指向的页面，后端必须真有接口。** 判断依据是后端有没有对应路由与 `@Permission`，
    **不是前端有没有 `.tsx`**。前端模块里躺着一个页面文件，不代表它调得通 ——
    `pay/notify/index` 与 `pay/app/index` 两页就是这样：前端页面齐全，
-   而 module-payment 根本没有 `/pay/notify`、`/pay/app` 控制器，实测 404。
+   而 module-finance 根本没有 `/pay/notify`、`/pay/app` 控制器，实测 404。
 
 反方向（后端有 `@Permission`、菜单里没有）不是 bug 但是缺口：那个能力只有 super_admin 用得上，
 任何角色都授不了。新增受权限保护的接口时，同一个 PR 里补上菜单种子。

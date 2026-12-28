@@ -4,6 +4,10 @@
 用户建 Key → 三种协议（OpenAI / Anthropic / Gemini）流式与非流式调用、跨协议、Responses、向量 → 扣费对账 →
 停用 Key、限速、余额不足、并发 20 路、上游 4xx。本地全量回归是 `harness/run.sh`（隔离库，不碰服务器）。
 
+## 1.0.1 路由约定
+
+新建渠道时服务清单留空，通过 `PUT /admin/gateway/channel/model-routes` 为每条路由填写 `channelId`、`upstreamModel` 和 `costDiscount`。此接口整体替换某个模型的服务路线。演练期间保留未选中路线与别名，结束后恢复原倍率。`live-fullchain.py` 要求目标路线预先配置倍率。`live-*.py` 会改服务端状态，应使用专门的演练实例和账号。离线执行 `python3 harness/test_release.py` 可验证路由参数及监控行为。
+
 ## 1. 模拟上游
 
 服务器本机的 `harness/mock-provider.py`（systemd：`netonapi-mock-a` 19001 正常、`netonapi-mock-b` 19002 永远 500）。

@@ -109,10 +109,10 @@ data class ProbeChannelRequest(val model: String? = null)
 
 
 @Serializable
-data class ChannelModelVO(val model: String, val costDiscount: String?, val enabled: Boolean)
+data class ChannelModelVO(val model: String, val costDiscount: String?, val enabled: Boolean, val capabilities: String? = null)
 
 @Serializable
-data class ConfigureChannelModelRequest(val channelId: Long, val model: String, val costDiscount: String?, val enabled: Boolean)
+data class ConfigureChannelModelRequest(val channelId: Long, val model: String, val costDiscount: String?, val enabled: Boolean, val capabilities: String? = null)
 
 @Serializable
 data class ChannelCostSettingsRequest(

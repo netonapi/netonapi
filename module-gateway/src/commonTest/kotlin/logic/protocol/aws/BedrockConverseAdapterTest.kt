@@ -28,7 +28,7 @@ class BedrockConverseAdapterTest {
 
     @Test
     fun usageNonStreamAndStream() {
-        assertEquals(Usage(10, 3, 4, 0), BedrockConverseAdapter.extractUsage(
+        assertEquals(Usage(10, 3, 4, 0, false), BedrockConverseAdapter.extractUsage(
             """{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":3,"cacheReadInputTokens":4}}"""))
         val acc = BedrockConverseAdapter.streamUsageAccumulator("{}")
         acc.feed("event: messageStart\ndata: {\"role\":\"assistant\"}\n\n")
@@ -36,6 +36,6 @@ class BedrockConverseAdapterTest {
         assertFalse(acc.terminalSeen())
         acc.feed("event: messageStop\ndata: {\"stopReason\":\"end_turn\"}\n\nevent: metadata\ndata: {\"usage\":{\"inputTokens\":7,\"outputTokens\":2,\"cacheWriteInputTokens\":5}}\n\n")
         assertTrue(acc.terminalSeen())
-        assertEquals(Usage(7, 2, 0, 5), acc.usage())
+        assertEquals(Usage(7, 2, 0, 5, false), acc.usage())
     }
 }

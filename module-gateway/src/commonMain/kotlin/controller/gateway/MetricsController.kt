@@ -51,6 +51,17 @@ class MetricsController {
         sb.append("# TYPE netonapi_settlements_manual_review gauge\n"); line("netonapi_settlements_manual_review", manual)
         val pending = db.fetchAll("SELECT COUNT(*) AS n FROM gateway_settlements WHERE status IN ('FINALIZE_PENDING','RELEASE_PENDING')", emptyMap()).firstOrNull()?.longOrNull("n") ?: 0
         sb.append("# TYPE netonapi_settlements_pending gauge\n"); line("netonapi_settlements_pending", pending)
+        val waiting = db.fetchAll(
+            "SELECT COALESCE(SUM(reserved_amount),0)::BIGINT AS held, MIN(created_at) AS oldest " +
+                "FROM gateway_settlements WHERE status IN ('FINALIZE_PENDING','RELEASE_PENDING','MANUAL_REVIEW') " +
+                "OR (status='RESERVED' AND created_at <= :reserved) OR (status='UPSTREAM_STARTED' AND created_at <= :upstream)",
+            mapOf("reserved" to now - logic.SettlementWorker.Config().reserveTtlMs,
+                "upstream" to now - logic.SettlementWorker.Config().upstreamTtlMs),
+        ).first()
+        line("netonapi_settlements_held_micro", waiting.longOrNull("held") ?: 0L)
+        line("netonapi_settlements_oldest_seconds", (now - (waiting.longOrNull("oldest") ?: now)).coerceAtLeast(0) / 1000)
+        val scan = db.fetchAll("SELECT last_scan_at FROM gateway_settlement_recovery WHERE id=1", emptyMap()).firstOrNull()
+        line("netonapi_settlements_last_scan_seconds", (scan?.longOrNull("last_scan_at") ?: 0L) / 1000)
         // 最近一次价源检查里待确认的官方价变动（有变化 + 可新增）；告警脚本据此提醒去「校准官方价」
         val sync = db.fetchAll("SELECT changed + new_models AS n FROM gateway_price_sync_runs ORDER BY id DESC LIMIT 1", emptyMap()).firstOrNull()?.longOrNull("n") ?: 0
         sb.append("# TYPE netonapi_price_pending_changes gauge\n"); line("netonapi_price_pending_changes", sync)

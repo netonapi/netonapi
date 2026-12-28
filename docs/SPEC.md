@@ -24,12 +24,12 @@ NetonAPI 是自托管的 LLM API 中转站，使用 Kotlin/Native，基于 [Neto
 
 | 项目 | 选型 |
 |------|------|
-| 语言 | Kotlin 2.4.20（Multiplatform） |
-| 框架 | Neton |
+| 语言 | Kotlin 2.5.0（Multiplatform） |
+| 框架 | Neton 1.2.0-beta.1 |
 | 编译 | Kotlin/Native → 原生二进制（`application.kexe`） |
 | 数据库 | 仅 PostgreSQL；Redis 可选（跨实例共享限流） |
 | 认证 | 管理台 / 用户控制台：JWT；LLM 转发：`sk-` API Key |
-| 构建 | Gradle 8.14.4 + KSP 2.3.12 |
+| 构建 | Gradle 8.14.4 + KSP 2.3.14 |
 | 日志 | 结构化日志，按天滚动（`logs/all.log`、`access.log`、`error.log`） |
 
 ---
@@ -42,15 +42,15 @@ NetonAPI 是自托管的 LLM API 中转站，使用 Kotlin/Native，基于 [Neto
 
 | 仓库 | 内容 | 引入方式 |
 |------|------|---------|
-| `neton` | 框架 | `includeBuild` |
-| `neton-ai` | LLM 协议编解码 | `includeBuild` |
+| `neton` | 框架 | Maven Central |
+| `neton-ai` | LLM 协议编解码 | Maven Central |
 | `geolite4k` | GeoIP | `includeBuild` |
-| `neton-application-contract` | 模块间契约 | `includeBuild` |
+| `neton-application-contract` | 模块间契约 | 源码子项目 |
 | `neton-application-module-system` | 用户 / 角色 / 菜单 / 权限 / 设置 / 审计 | 源码子项目 |
 | `neton-application-module-infra` | 文件、定时任务、领域事件等基础设施 | 源码子项目 |
 | `neton-application-module-account` | 终端用户账号：注册、登录、资料、找回密码 | 源码子项目 |
 | `neton-application-module-member` | 会员：分组、等级等 | 源码子项目 |
-| `neton-application-module-payment` | 支付：通道、订单、钱包、充值 | 源码子项目 |
+| `neton-application-module-finance` | 支付：通道、订单、钱包、充值 | 源码子项目 |
 | `neton-application-module-platform` | 开放平台 | 源码子项目 |
 | 本仓 `module-gateway/` | **NetonAPI 核心**：渠道、模型目录、计价、转发、结算（NetonAPI 独有，随服务端仓维护） | 源码子项目 |
 
@@ -60,7 +60,7 @@ NetonAPI 是自托管的 LLM API 中转站，使用 Kotlin/Native，基于 [Neto
 ### 2.2 装配
 
 模块列表唯一来源：`application/build.gradle.kts` 里的 `ksp { arg("neton.modules", ...) }`，当前为
-`system,infra,account,member,payment,platform,gateway`。KSP 据此生成 `GeneratedApplicationModules`，
+`system,infra,account,member,finance,platform,gateway`。KSP 据此生成 `GeneratedApplicationModules`，
 `migrate` 子命令、启动 precheck 与服务启动共用这一份列表。
 
 ---
@@ -111,7 +111,7 @@ Controller  ──  HTTP 路由、参数绑定、@Permission、统一响应包�
 - 配置文件在 `application/config/`：`application.conf`、`database.conf`、`routing.conf`、`storage.conf`、`geolite.conf`。
 - 每一项都能用环境变量覆盖：`NETON_` 前缀、`__` 表示点、路径小写（`NETON_SECURITY__JWT__SECRETKEY` → `security.jwt.secretKey`）。
 - 产品自身的开关用 `NETONAPI_*`（如 `NETONAPI_CHANNEL_KEY_ENC_KEY`、`NETONAPI_SALE_MARKUP`、`NETONAPI_MIN_MARGIN`、`NETONAPI_PRICEBOOK_TTL_MILLIS`）。
-- 运营可调的业务设置存在数据库 `system_settings`，后台「系统设置」修改即时生效（如 `payment.mock.enabled`）。
+- 运营可调的业务设置存在数据库 `system_settings`，后台「系统设置」修改即时生效。模拟支付还要求 dev/test 环境及 `NETON_PAYMENT_ALLOW_MOCK=true`。
 - 默认端口 `8800`。部署、密钥与反向代理见 `nanogate` 仓的 `DEPLOY.md`。
 
 ---

@@ -55,7 +55,7 @@ class ChannelLogic(private val log: Logger) {
         val discounts = ChannelModelDiscounts.forChannel(channel.id)
         val models = ModelRoutes.csv(channel.supportedModels) + ModelRoutes.mappingOf(channel.modelMapping).values +
             enabled + discounts.keys
-        return models.distinct().sorted().map { ChannelModelVO(it, discounts[it], it in enabled) }
+        return models.distinct().sorted().map { ChannelModelVO(it, discounts[it], it in enabled, RelayRouter.scoped(channel,it).joinToString(",")) }
     }
 
     suspend fun configureModel(request: ConfigureChannelModelRequest) {
@@ -77,7 +77,9 @@ class ChannelLogic(private val log: Logger) {
             }
             if (discount == null) ChannelModelDiscounts.clear(channel.id, upstream)
             else ChannelModelDiscounts.save(channel.id, upstream, discount)
-            if (models != next) ChannelTable.update(channel.copy(models = next.joinToString(",")))
+            val caps = request.capabilities?.let { RelayRouter.configure(channel, upstream, it) } ?: channel.capabilities
+            if (models != next || caps != channel.capabilities)
+                ChannelTable.update(channel.copy(models = next.joinToString(","), capabilities = caps))
         }
         PriceBook.invalidate()
     }
@@ -139,8 +141,9 @@ class ChannelLogic(private val log: Logger) {
     suspend fun deleteKey(id: Long) { ChannelKeyTable.destroy(id) }
 
     /** 选 Key 并解密——调用方拿到的是可直接用于上游认证的明文，DB 内仍是密文。 */
-    suspend fun pickKey(channelId: Long): ChannelKey? =
+    suspend fun pickKey(channelId: Long, videoSigning: Boolean = false): ChannelKey? =
         pickAvailable(listKeys(channelId))?.let { it.copy(apiKey = GatewayCrypto.open(it.apiKey)) }
+            ?.takeIf { videoSigning || '|' !in it.apiKey }
 
     // ===== 容错：失败计数 / 自动禁用 / 渠道挂起（FailurePolicy 应用侧） =====
 

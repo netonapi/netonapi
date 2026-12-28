@@ -6,7 +6,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 /**
- * 充值汇率（每 1 单位 pay_orders.price 发多少 μUSD）：没配 = 在线充值未开通（提示联系客户经理），
+ * 充值汇率（每 1 单位 finance_orders.price 发多少 μUSD）：没配 = 在线充值未开通（提示联系客户经理），
  * 不是 500，也不是按 1:1 发；写错了仍要响（运维错误，静默猜汇率比拒绝更糟）。
  */
 class RechargeRateTest {

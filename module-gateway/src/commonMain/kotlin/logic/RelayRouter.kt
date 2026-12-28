@@ -15,6 +15,7 @@ object RelayRouter {
     /** 已知能力全集：管理端写渠道时按它校验——拼错的能力名等于悄悄关掉一条端点。 */
     /** 图片生成：/v1/images/generations。按次计价的模型（DALL·E）没有 usage，靠定价里的「按次」收费。 */
     const val CAP_IMAGES = "images"
+    const val CAP_VIDEOS = "videos"
 
     /** 重排序：/v1/rerank（Jina / Cohere 形状，OpenAI 兼容站常带）。usage 只有 total_tokens，按输入计。 */
     const val CAP_RERANK = "rerank"
@@ -22,15 +23,18 @@ object RelayRouter {
     /** 音频：/v1/audio/speech（文本→音频）、/v1/audio/transcriptions、/v1/audio/translations（音频→文本）。 */
     const val CAP_AUDIO = "audio"
 
-    val KNOWN_CAPABILITIES = setOf(CAP_CHAT, CAP_EMBEDDINGS, CAP_IMAGES, CAP_RERANK, CAP_AUDIO)
+    val KNOWN_CAPABILITIES = setOf("compact", "moderation", "thinking", "cache", CAP_CHAT, CAP_EMBEDDINGS, CAP_IMAGES, CAP_VIDEOS, "video_cancel", CAP_RERANK, CAP_AUDIO) + videoProtocols
 
     /**
      * 入站端点 → 需要的上游能力。只看模型清单会把 embeddings 路由到只会 chat 的渠道，
      * 上游 404 之后还要走重试、结算回滚与一条 error 日志——在候选阶段就按能力过滤便宜得多。
      */
     fun capabilityFor(path: String): String = when {
+        path == COMPACT -> "compact"
+        path == MODERATION -> "moderation"
         path == "/v1/embeddings" -> CAP_EMBEDDINGS
-        path == "/v1/images/generations" -> CAP_IMAGES
+        path == "/v1/images/generations" || path == "/v1/images/edits" -> CAP_IMAGES
+        path == "/v1/videos" -> CAP_VIDEOS
         path == "/v1/rerank" -> CAP_RERANK
         path.startsWith("/v1/audio/") -> CAP_AUDIO
         // Gemini 原生面：/v1beta/models/{model}:{action}，能力由 action 决定
@@ -52,7 +56,7 @@ object RelayRouter {
                 ch.cooldownUntil <= nowMs &&
                 modelSupported(ch, model) &&
                 ch.groups.split(',').map { it.trim() }.contains(group) &&
-                capabilitySupported(ch, capability)
+                capability in capabilities(ch, model)
         }
 
     /**
@@ -83,7 +87,7 @@ object RelayRouter {
         if (modeled.isEmpty()) return Reason.MODEL_NOT_LISTED
         val grouped = modeled.filter { ch -> ch.groups.split(',').map { it.trim() }.contains(group) }
         if (grouped.isEmpty()) return Reason.GROUP_NOT_SERVED
-        if (grouped.none { capabilitySupported(it, capability) }) return Reason.CAPABILITY_MISSING
+        if (grouped.none { capability in capabilities(it, model) }) return Reason.CAPABILITY_MISSING
         return Reason.UNKNOWN
     }
 
@@ -94,12 +98,31 @@ object RelayRouter {
     fun requireCapabilities(csv: String): String {
         val items = csv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         if (items.isEmpty()) rejectField("capabilities", GatewayErrorCodes.CHANNEL_CAPABILITIES_REQUIRED)
-        if (items.any { it !in KNOWN_CAPABILITIES }) rejectField("capabilities", GatewayErrorCodes.CHANNEL_CAPABILITY_UNKNOWN)
+        if (items.distinct().count { it in videoProtocols } > 1 || items.any {
+            val name = it.substringBefore('@')
+            name !in KNOWN_CAPABILITIES || ('@' in it && (name.startsWith("video_") ||
+                !it.substringAfter('@').matches(Regex("[A-Za-z0-9_.:/@-]+"))))
+        }) rejectField("capabilities", GatewayErrorCodes.CHANNEL_CAPABILITY_UNKNOWN)
         return items.distinct().joinToString(",")
     }
 
-    private fun capabilitySupported(ch: Channel, capability: String): Boolean =
-        ch.capabilities.split(',').map { it.trim() }.contains(capability)
+    fun scoped(ch: Channel, upstream: String) = ModelRoutes.csv(ch.capabilities)
+        .filter { '@' in it && it.substringAfter('@') == upstream }.map { it.substringBefore('@') }
+
+    fun capabilities(ch: Channel, model: String): Set<String> {
+        val defaults = ModelRoutes.csv(ch.capabilities).filter { '@' !in it }
+        val specific = scoped(ch,ModelRoutes.upstreamModel(ch,model))
+        return if (specific.isEmpty()) defaults.toSet()
+            else (specific + defaults.filter { it.startsWith("video_") }).toSet()
+    }
+
+    fun configure(ch: Channel, upstream: String, csv: String): String {
+        val items = ModelRoutes.csv(ch.capabilities).filterNot { '@' in it && it.substringAfter('@') == upstream }
+        val selected = ModelRoutes.csv(csv)
+        if (selected.any { '@' in it || it.startsWith("video_") })
+            rejectField("capabilities", GatewayErrorCodes.CHANNEL_CAPABILITY_UNKNOWN)
+        return requireCapabilities((items + selected.map { "$it@$upstream" }).joinToString(","))
+    }
 
     private fun modelSupported(ch: Channel, model: String): Boolean = model in ModelRoutes.csv(ch.models)
 

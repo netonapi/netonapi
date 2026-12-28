@@ -5,6 +5,10 @@
 >
 > 本文是 V004 SQL 的前置门（状态转换矩阵 + 崩溃点表）。**迁移一旦应用到保留数据库即冻结**，后续只能新增 V005。
 
+## 1.0.1 实施补充
+
+V033 引入 `gateway_settlement_reviews` 和 `gateway_settlement_recovery`。按 token 计量缺失、非法或全零时转人工并保留预留。财务按凭据在管理台裁决，账务、审计和状态变更同事务。已有金额原样重放，缺用量时只接受按冻结快照补算，快照损坏时拒绝补扣。参见[复核与对账](../../docs/releases/1.0.1.md)。从请求创建起满 60 分钟，恢复任务自动释放无计量、无已记金额且两侧预留相符的待复核单。释放不扣款、不增加 Key 用量，不生成消费流水或零元消费日志。系统裁决在同一事务写入 `gateway_settlement_reviews`，操作人 `actor_id=0`、策略 `unmetered_timeout_v1`。已释放订单不得事后补扣。平台自行承担无法确认的成本风险。下文的 V004 设计记录保留原始背景，实际调度与接口以本次实施补充为准。
+
 ## 1. 要解决的问题（当前 P0）
 
 | 问题 | 现状 | 后果 |
@@ -20,7 +24,7 @@
 | 说法 | 成立范围 |
 |---|---|
 | **收入有资金保障** | ✅ RESERVED 提交后才调上游；预留在账上，不会「已服务但完全无记录」 |
-| **结算可自动恢复** | ⚠️ **仅当 payload 已落库**（FINALIZE_PENDING 起）。见 §6 C3′：T3 落库失败且进程崩溃 → 真实 usage 永久丢失，只能人工处理 |
+| **结算可自动恢复** | ⚠️ **仅当 payload 已落库**（FINALIZE_PENDING 起）。见 §6 C3′：T3 落库失败且进程崩溃 → 真实 usage 永久丢失，转限时复核 |
 
 ## 2. 前置依赖
 
@@ -142,7 +146,7 @@ RESERVED ──T2──► UPSTREAM_STARTED ──T3──► FINALIZE_PENDING �
 | T10 | RELEASE_PENDING → MANUAL_REVIEW | `status='RELEASE_PENDING' AND attempts>=MAX` | worker | 竞争者已推进 |
 | T11 | RELEASE_PENDING → RELEASE_PENDING | `status='RELEASE_PENDING'` | release 失败：`attempts+1`、退避 | 竞争者已推进 |
 
-**不存在的转换一律拒绝**（RELEASED → FINALIZED、FINALIZED → 任何、MANUAL_REVIEW → 自动态）。
+**不存在的转换一律拒绝**（RELEASED → FINALIZED、FINALIZED → 任何，超时释放例外见上方实施补充）。
 `affected=0` 时重读当前状态：已是目标态或其下游态 → 幂等成功；不相容态 → 冲突报错；查无此行 → NotFound。
 
 进入 MANUAL_REVIEW 时必须写 `retry_action`（FINALIZE / RELEASE）与 `last_error`，供人工判断当时在做什么。
@@ -213,8 +217,7 @@ reserve 时固化售价轨与官方轨；选定/切换上游渠道时并入渠�
 - **严格校验、无回退**：JSON 非法、任一轨字段缺失、数值越界、`ratio`/`costDiscount` 不在 `(0,100]`
   → 一律视为快照损坏：**保留预留资金**、转 `MANUAL_REVIEW`、打 CRITICAL 告警。
   绝不回退实时价（那会重新制造「旧价预留、新价扣款」），也绝不用 `"0"`/`"1.0"` 默认值静默补齐。
-- **毛利倒挂**（`cost > charged`）：折扣 >1 的渠道或倍率 <1 的用户组仍可能压穿成本，
-  记 `margin inversion` 告警（发布闸门挡的是配错价，不是经营策略）。
+- **毛利倒挂**（`cost > charged`）：按实际用户价和采购成本在发往上游前拦截。结算阶段仍保留 `margin inversion` 告警。
 - **升级兼容**：v1 单轨快照（`{"input":...}`）不被 v2 解析器接受 → 升级时在途老记录会转人工。
   发布前排空在途请求即可避免。
 
@@ -254,21 +257,20 @@ finalize 事务同时：释放预留（`quota_reserved -= R`、`reserved_balance
 |---|---|
 | 实际 < 预留 | 释放差额 |
 | 实际 = 预留 | 直接完成 |
-| 实际 > 预留（理论不应发生） | `outcome='OVERAGE'`、**按实际入账**、阻止该 token 后续请求、告警；**不得静默截断收费** |
+| 实际 > 预留（理论不应发生） | `outcome='OVERAGE'`、**按实际入账**、记录告警并按余额与预算校验后续请求；**不得静默截断收费** |
 | 取消 / 首字节前失败 | 释放全部预留（T5→T6） |
 | midstream partial | 按已知 usage / 按次价格结算 |
 
 **OVERAGE 定性（P1 修订）**：它是 **`outcome` 取值 + 告警**，**不是状态**——settlement 仍到达 `FINALIZED`
-（钱已结清），异常只记录在 outcome 并触发告警与 token 阻断。状态机中不存在 OVERAGE 节点。
+（钱已结清），异常只记录在 outcome 并触发告警。状态机中不存在 OVERAGE 节点。
 
 **终态不变量**：任一 settlement 到达 FINALIZED 或 RELEASED 后，其对 `quota_reserved` 与 `reserved_balance`
 的贡献必须为 **0**。所有释放/结算路径测试都断言 reserved 归零。
-（MANUAL_REVIEW 是**例外**：预留被有意保留，等待人工——测试须显式断言"仍持有预留"。）
+（MANUAL_REVIEW 是**例外**：预留被有意保留，等待限时复核——测试须显式断言"仍持有预留"。）
 
 ## 9. SettlementWorker（P0 修订：两阶段，不反转锁序）
 
-gateway 只提供 **`SettlementWorker.tick(): TickResult`**（一次扫描+推进），**不耦合 infra 模块**；
-由 application/infra 调度器装配周期调用。
+`SettlementRecoveryJob` 每分钟调用 `SettlementWorker.tick()`。租约按批次生成，预留超时 60 秒，上游超时 35 分钟，默认批量 20。手动 tick 仅可指定批量 1–100。扫描成功写入数据库心跳。
 
 **两阶段，避免 settlement → token → account 的锁序反转（会自造死锁）**：
 
@@ -295,7 +297,7 @@ gateway 只提供 **`SettlementWorker.tick(): TickResult`**（一次扫描+推�
 
 - 重试分类（**有界退避 + jitter**）：PostgreSQL `40001`（serialization_failure）、`40P01`（deadlock_detected）；
   MySQL `1213`（deadlock）、`1205`（lock wait timeout）。
-- 超 `MAX_ATTEMPTS` → T8 / T10 MANUAL_REVIEW（记 `retry_action`），不再自动重试。
+- 超 `MAX_ATTEMPTS` → T8 / T10 MANUAL_REVIEW（记 `retry_action`），停止原动作重放，无计量且无金额时仍适用超时释放。
 
 ## 10. 测试矩阵（真实 S8）
 

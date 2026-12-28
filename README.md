@@ -1,5 +1,7 @@
 # NetonAPI Backend
 
+[1.1.0 media guide](docs/releases/1.1.0.md) · Internal candidate
+
 **English** | [简体中文](./README.zh-Hans.md)
 
 NetonAPI is a self-hosted LLM API gateway. One set of issued keys serves three upstream
@@ -15,8 +17,8 @@ logic lives in the module repositories, not here.
 
 | | |
 |---|---|
-| Language | Kotlin 2.4.20 (Multiplatform) |
-| Build | Gradle 8.14.4 + KSP 2.3.12 |
+| Language | Kotlin 2.5.0 (Multiplatform) |
+| Build | Gradle 8.14.4 + KSP 2.3.14 |
 | Runtime | Kotlin/Native static executable (`application.kexe`), no JVM |
 | Datastores | PostgreSQL (billing, ledger, channels) · Redis (optional: shared rate limits) |
 | Default port | `8800` |
@@ -61,7 +63,7 @@ price, every channel carries its real cost, a price that would lose money cannot
 | **Pricing** | Anchored to the official price: sale = official × markup; groups and individual users can get "N% of official" per model | Ratio system: model ratio × completion ratio × group ratio; fixed per-request price; tiered expression pricing | Ratio system: group ratio × model ratio × completion ratio |
 | **Per-user, per-model negotiated price** | Yes ("Negotiated pricing": find a user, discount model by model, in bulk) | Via user group ratio | Via user group ratio |
 | **Real channel cost** | Each channel records its cost (official × discount / upstream pricing API / per-model manual); abnormal jumps wait for approval | Not covered in public docs | Not covered in public docs |
-| **Margin protection** | A price below channel cost **cannot be saved**; price health check shows the worst margin per group × channel; profit dashboard | Not covered in public docs | Not covered in public docs |
+| **Margin protection** | Negotiated prices are checked on save and unprofitable routes are skipped before dispatch; price health check shows the worst margin per group × channel; profit dashboard | Not covered in public docs | Not covered in public docs |
 | **Official price upkeep** | Scheduled sync from a price source; changes held for operator approval; full price history | Ratio settings, can sync upstream ratios | Built-in default ratios, edited by hand |
 | **Charge vs. displayed price** | Charge = tokens × the unit price the user sees (rounded per item); console, price list and bill agree; unknown cache price bills at input price | Pre-deduct, then settle the difference | Pre-deduct, then settle |
 | **Ledger** | Two-phase reserve → settle, crash-recoverable, anomalies go to a manual review queue; price snapshot frozen per request | Pre-deduct + post-settle | Pre-deduct + post-settle |
@@ -70,12 +72,12 @@ price, every channel carries its real cost, a price that would lose money cannot
 | **Inbound protocols** | Native OpenAI (Chat, Responses), Anthropic and Gemini endpoints, **converted in any direction** (tools, images, thinking, cache usage preserved) | Conversion among OpenAI Chat, Responses, Anthropic and Gemini; Realtime WebSocket | Unified to the OpenAI format |
 | **Upstream types** | OpenAI-compatible, Azure OpenAI, Anthropic, Gemini, AWS Bedrock, Vertex AI | Dozens, domestic and international | 30+ providers |
 | **Channel failover** | Priority + weight; automatic failover; an upstream "model not found" moves to the next channel instead of failing the user; key auto-disable and cooldown; scheduled probes | Priority + weight, retries, channel affinity, multiple keys | Load balancing, retries, auto-disable by success rate |
-| **Task APIs** (Midjourney, video…) | Not yet | Yes (JavaScript plugins) | No |
+| **Task APIs** (Midjourney, video…) | Video jobs and compatible remix | Yes (JavaScript plugins) | No |
 | **Operator permissions** | Menu- and button-level permissions; preset gateway ops / finance / support / read-only roles | Fine-grained permissions | Admin / root |
 | **User sign-in** | Username and password, SMS code (needs an SMS provider), email password reset | OAuth / OIDC, passkeys, 2FA | Email, GitHub, Feishu, WeChat |
 | **Top-up** | Manual top-up by admins, redemption codes, online payment (Alipay, aggregators, pluggable); payment secrets write-only | Redemption codes, EPay, Stripe, subscriptions | Redemption codes, top-up link |
 | **Build and deploy** | Kotlin/Native **single native executable**, no JVM at runtime; PostgreSQL (Redis optional) | Go binary / Docker; SQLite / MySQL / PostgreSQL | Go binary / Docker; SQLite / MySQL |
-| **Status** | 1.0.0 | Releasing continuously (v1.0.0-rc series) | Latest release v0.6.10 (2025-02), none since |
+| **Status** | [1.1.0 candidate](docs/releases/1.1.0.md) | Releasing continuously (v1.0.0-rc series) | Latest release v0.6.10 (2025-02), none since |
 
 The new-api and one-api columns are compiled from their public READMEs and documentation (2026-11). "Not covered in public docs" means
 we found no description, not that the feature certainly does not exist; check their latest releases for details.
@@ -88,12 +90,13 @@ so it must sit exactly two levels below the directory that holds `Neton/`:
 ```
 projects/
 ├── Neton/
+│   ├── geolite4k/
 │   ├── neton-application-contract/         # module contracts
 │   ├── neton-application-module-system/
 │   ├── neton-application-module-infra/
 │   ├── neton-application-module-account/
 │   ├── neton-application-module-member/
-│   ├── neton-application-module-payment/
+│   ├── neton-application-module-finance/
 │   └── neton-application-module-platform/
 └── <workspace>/                            # any name for Gradle…
     └── netonapi-backend/                   # ← this repository
@@ -102,14 +105,21 @@ projects/
 
 The contract and the modules are pulled in as **source subprojects** (`include(...)` +
 `projectDir`) — each of them keeps its own `settings.gradle.kts` and stays independently buildable.
-The Neton framework, `neton-ai` and `geolite4k` come from Maven Central at the versions in
-`gradle.properties` (`netonVersion`, `netonAiVersion`, `geolite4kVersion`). To build against
-unreleased framework changes, check out `neton`, `neton-ai` and `geolite4k` under `Neton/` and pass
+GeoLite4K builds from the pinned source checkout. The 0.2.0 neton-ai build is pinned under Neton/neton-ai. Neton 1.2.0-beta.1 resolves from Maven Central using
+`gradle.properties` (`netonVersion`, `netonAiVersion`). To build against
+unreleased framework changes, check out `neton` and `neton-ai` under `Neton/` and pass
 `-Pnetonapi.frameworkSource=true`, which swaps them in as composite builds.
 
 ### Build prerequisites
 
-Every repository listed above is public, so the build needs nothing beyond public sources.
+For 1.1.0 run `./scripts/prepare-release.sh /path/to/new-directory` from the distribution
+workspace and build inside `new-directory/NewGate/netonapi-backend`. This selects the
+revisions in `deploy/dependencies.lock`, installs the migration generator and prepares the
+shared PostgreSQL test fixtures. For manual assembly, copy
+`gradle/embed-migration-resources.gradle.kts` to `../../Neton/neton/scripts/` and include
+`../../Neton/geolite4k/src/nativeTest/resources/GeoLite2-City-Test.mmdb` for native tests.
+Run `python3 scripts/prepare-infra-tests.py` only inside an isolated copy of the pinned
+modules. It updates two database fixtures in the sibling infra test sources.
 The Docker build expects the outer
 directory names `Neton/` and `NewGate/`, because its `COPY` sources are literal paths.
 
@@ -171,7 +181,7 @@ The module list has exactly one source of truth — `ksp { arg("neton.modules", 
 `migrate` subcommand, the startup precheck and `serve` all consume, so adding or dropping a
 module is a two-line change (a dependency plus an id) and cannot drift out of sync.
 
-`system` · `infra` · `account` · `member` · `payment` · `platform` · `gateway`
+`system` · `infra` · `account` · `member` · `finance` · `platform` · `gateway`
 
 ## Tests
 

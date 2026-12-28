@@ -123,7 +123,15 @@ class PricingCheckLogic(private val channelLogic: ChannelLogic) {
         val discounts = ChannelModelDiscounts.all()
         @OptIn(kotlin.time.ExperimentalTime::class)
         val now = kotlin.time.Clock.System.now().toEpochMilliseconds()
-        val rows = prices.sortedBy { it.model }.map { row(it, byModel, groups, channels, policy, costs, discounts, now) }
+        val rows = prices.sortedBy { it.model }.map { price ->
+            try {
+                row(price, byModel, groups, channels, policy, costs, discounts, now)
+            } catch (e: IllegalArgumentException) {
+                invalidRow(price)
+            } catch (e: neton.core.http.ValidationException) {
+                invalidRow(price)
+            }
+        }
         // 统计只看上架的模型：价格库里的行不对外，亏不亏本无所谓
         val offered = rows.filter { it.listed == 1 }
         return PricingCheckResult(
@@ -137,6 +145,12 @@ class PricingCheckLogic(private val channelLogic: ChannelLogic) {
         )
     }
 
+    private fun invalidRow(price: ModelPrice) = PricingCheckRow(
+                id = price.id, model = price.model, mode = "INVALID",
+                officialInput = price.inputPrice, officialOutput = price.outputPrice,
+                saleInput = "", saleOutput = "", status = INVALID, listed = price.listed, access = price.access,
+            )
+
     private suspend fun row(
         price: ModelPrice,
         byModel: Map<String, ModelPrice>,
@@ -148,11 +162,7 @@ class PricingCheckLogic(private val channelLogic: ChannelLogic) {
         now: Long,
     ): PricingCheckRow {
         val sale = runCatching { SalePricing.resolve(price, policy.markup) }.getOrNull()
-            ?: return PricingCheckRow(
-                id = price.id, model = price.model, mode = "INVALID",
-                officialInput = price.inputPrice, officialOutput = price.outputPrice,
-                saleInput = "", saleOutput = "", status = INVALID, listed = price.listed, access = price.access,
-            )
+            ?: return invalidRow(price)
         val combos = mutableListOf<PricingCombo>()
         val routes = mutableListOf<ChannelRouteVO>()
         for (ch in channels) {
@@ -175,7 +185,7 @@ class PricingCheckLogic(private val channelLogic: ChannelLogic) {
                 combos += tiered(gq.sale, basis.price, g.copy(ratio = gq.ratio), ch, basis.discount, policy.minMargin).copy(costSource = basis.source)
             }
         }
-        val worst = combos.minWithOrNull(compareBy<PricingCombo> { it.marginBp }.thenBy { it.revenue - it.cost })
+        val worst = combos.minWithOrNull(worstFirst)
         val mode = SalePricing.mode(price)
         return PricingCheckRow(
             id = price.id,
@@ -190,7 +200,7 @@ class PricingCheckLogic(private val channelLogic: ChannelLogic) {
             salePerRequest = sale.perRequestPrice,
             status = worst?.status ?: UNSERVED,
             worst = worst,
-            flagged = combos.filter { it.status != OK }.sortedBy { it.marginBp }.take(MAX_FLAGGED),
+            flagged = combos.filter { it.status != OK }.sortedWith(worstFirst).take(MAX_FLAGGED),
             comboCount = combos.size,
             displayName = price.displayName,
             saleTiers = PricingTiers.parse(sale.tiers),
@@ -225,46 +235,7 @@ class PricingCheckLogic(private val channelLogic: ChannelLogic) {
                 out += tiered(quote.sale, basis.price, g.copy(ratio = quote.ratio), ch, basis.discount, policy.minMargin).copy(costSource = basis.source)
             }
         }
-        return out.sortedWith(compareBy<PricingCombo> { it.marginBp }.thenBy { it.revenue - it.cost })
-    }
-
-    private fun tiered(sale: ModelPrice, cost: ModelPrice, g: GatewayGroup, ch: Channel, discount: String, minMargin: String): PricingCombo {
-        val points = (PricingTiers.parse(sale.tiers).orEmpty() + PricingTiers.parse(cost.tiers).orEmpty())
-            .map { it.maxPromptTokens ?: Long.MAX_VALUE }.distinct().sorted().ifEmpty { listOf(0L) }
-        return points.map { len ->
-            combo(PricingTiers.select(sale, len), PricingTiers.select(cost, len), g, ch, discount, minMargin)
-                .copy(tier = PricingTiers.tierIndex(sale, len))
-        }.minWith(compareBy<PricingCombo> { it.marginBp }.thenBy { it.revenue - it.cost })
-    }
-
-    private fun combo(sale: ModelPrice, cost: ModelPrice, g: GatewayGroup, ch: Channel, discount: String, minMargin: String): PricingCombo {
-        // 按次计价：售价轨按次就只比按次；否则比 token 各维度（只比成本 > 0 的维度，免费维度不算亏）
-        val dims: List<Triple<String, Long, Long>> = if (sale.perRequestPrice != null) {
-            listOf(Triple("perRequest", sale.perRequestPrice, cost.perRequestPrice ?: 0L))
-        } else listOf(
-            Triple("input", PricingCalc.parseMicro(sale.inputPrice), PricingCalc.parseMicro(cost.inputPrice)),
-            Triple("output", PricingCalc.parseMicro(sale.outputPrice), PricingCalc.parseMicro(cost.outputPrice)),
-            Triple("cacheRead", PricingCalc.parseMicro(sale.cacheReadPrice), PricingCalc.parseMicro(cost.cacheReadPrice)),
-            Triple("cacheWrite", PricingCalc.parseMicro(sale.cacheWritePrice), PricingCalc.parseMicro(cost.cacheWritePrice)),
-        )
-        val evaluated = dims.map { (dim, saleMicro, officialMicro) ->
-            val revenue = SalePricing.scaleMicro(saleMicro, g.ratio)
-            val c = SalePricing.scaleMicro(officialMicro, discount)
-            val floor = SalePricing.scaleMicro(c, minMargin)
-            val bp = when {
-                revenue > 0 -> ((revenue - c) * 10_000 / revenue).toInt()
-                c > 0 -> -10_000
-                else -> 10_000
-            }
-            val status = when {
-                revenue < c -> LOSS
-                revenue < floor -> THIN
-                else -> OK
-            }
-            PricingCombo(g.code, g.ratio, ch.id, ch.name, discount, cost.model, dim, revenue, c, bp, status)
-        }
-        // 只看真有成本的维度；全免费的模型取第一项展示
-        return evaluated.filter { it.cost > 0 }.minByOrNull { it.marginBp } ?: evaluated.first()
+        return out.sortedWith(worstFirst)
     }
 
     /** 渠道是否承载这个模型；承载时返回实际打给上游的模型名。与 RelayRouter / RequestRewriter 的口径一致。 */
@@ -275,6 +246,59 @@ class PricingCheckLogic(private val channelLogic: ChannelLogic) {
         price.saleOverride?.let { runCatching { json.parseToJsonElement(it).jsonObject["markup"]?.jsonPrimitive?.contentOrNull }.getOrNull() }
 
     companion object {
+        internal val worstFirst = compareBy<PricingCombo> { when (it.status) {
+            LOSS -> 0
+            THIN -> 1
+            else -> 2
+        } }.thenBy { it.marginBp }.thenBy { it.revenue - it.cost }
+
+        private fun marginBp(revenue: Long, cost: Long): Int {
+            val delta = revenue - cost
+            val bp = if (delta in Long.MIN_VALUE / 10_000..Long.MAX_VALUE / 10_000)
+                delta * 10_000 / revenue
+            else (delta.toDouble() / revenue * 10_000).toLong()
+            return bp.coerceIn(Int.MIN_VALUE.toLong(), 10_000L).toInt()
+        }
+
+        internal fun tiered(sale: ModelPrice, cost: ModelPrice, g: GatewayGroup, ch: Channel, discount: String, minMargin: String): PricingCombo {
+            val points = (PricingTiers.parse(sale.tiers).orEmpty() + PricingTiers.parse(cost.tiers).orEmpty())
+                .map { it.maxPromptTokens ?: Long.MAX_VALUE }.distinct().sorted().ifEmpty { listOf(0L) }
+            return points.map { len ->
+                combo(PricingTiers.select(sale, len), PricingTiers.select(cost, len), g, ch, discount, minMargin)
+                    .copy(tier = PricingTiers.tierIndex(sale, len))
+            }.minWith(worstFirst)
+        }
+
+        private fun combo(saleRaw: ModelPrice, costRaw: ModelPrice, g: GatewayGroup, ch: Channel, discount: String, minMargin: String): PricingCombo {
+            val sale = PricingCalc.effectivePrice(saleRaw, g.ratio)
+            val cost = PricingCalc.effectivePrice(costRaw, discount)
+            require((sale.perRequestPrice == null) == (cost.perRequestPrice == null)) { "incompatible billing units" }
+            val dims: List<Triple<String, Long, Long>> = if (sale.perRequestPrice != null) {
+                listOf(Triple("perRequest", sale.perRequestPrice, cost.perRequestPrice ?: 0L))
+            } else listOf(
+                Triple("input", PricingCalc.parseMicro(sale.inputPrice), PricingCalc.parseMicro(cost.inputPrice)),
+                Triple("output", PricingCalc.parseMicro(sale.outputPrice), PricingCalc.parseMicro(cost.outputPrice)),
+                Triple("cacheRead", PricingCalc.parseMicro(sale.cacheReadPrice), PricingCalc.parseMicro(cost.cacheReadPrice)),
+                Triple("cacheWrite", PricingCalc.parseMicro(sale.cacheWritePrice), PricingCalc.parseMicro(cost.cacheWritePrice)),
+            )
+            val evaluated = dims.map { (dim, revenue, c) ->
+                val floor = SalePricing.scaleMicro(c, minMargin)
+                val bp = when {
+                    revenue > 0 -> marginBp(revenue, c)
+                    c > 0 -> -10_000
+                    else -> 10_000
+                }
+                val status = when {
+                    revenue < c -> LOSS
+                    revenue < floor -> THIN
+                    else -> OK
+                }
+                PricingCombo(g.code, g.ratio, ch.id, ch.name, discount, cost.model, dim, revenue, c, bp, status)
+            }
+            // 只看真有成本的维度；全免费的模型取第一项展示
+            return evaluated.filter { it.cost > 0 }.minWithOrNull(worstFirst) ?: evaluated.first()
+        }
+
         const val HINT_PRIORITY_COST_INVERSION = "PRIORITY_COST_INVERSION"
         const val HINT_UPSTREAM_NOT_PRICED = "UPSTREAM_NOT_PRICED"
         const val HINT_COST_STALE = "COST_STALE"

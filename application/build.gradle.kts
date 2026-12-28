@@ -15,7 +15,6 @@ kotlin {
                 entryPoint = "main"
             }
         }
-        val coreInterop = rootProject.file("../../Neton/neton/neton-core/build/nativeInterop/${target.name}").absolutePath
         // 在 macOS 上交叉编译 Linux 时，链接器找不到目标机的 libcurl.so：把它从目标机拷到本地某目录，
         // 用 -Pnetonapi.linuxX64.libDir=<dir>（或 NETONAPI_LINUX_X64_LIBDIR）指过来。Linux 本机构建不需要。
         val envName = target.name.replace(Regex("([a-z])([A-Z])"), "$1_$2").uppercase()
@@ -23,8 +22,6 @@ kotlin {
             .orElse(providers.environmentVariable("NETONAPI_${envName}_LIBDIR"))
             .orNull
         target.binaries.forEach { binary ->
-            binary.linkerOpts.add("-L$coreInterop")
-            binary.linkerOpts.add("-lenv")
             if (extraLibDir != null) binary.linkerOpts.add("-L${file(extraLibDir).absolutePath}")
         }
     }
@@ -47,7 +44,7 @@ kotlin {
                 implementation(project(":module-account"))
                 implementation(project(":module-member"))
                 implementation(project(":module-gateway"))
-                implementation(project(":module-payment"))
+                implementation(project(":module-finance"))
                 implementation(project(":module-platform"))
 
                 // 框架依赖
@@ -82,19 +79,9 @@ dependencies {
 // 子命令 / startup precheck / serve modules(...) 三处共用，不再手写模块列表。
 // 顺序 = 声明顺序（Neton.run 内部仍按 dependsOn 拓扑排序兜底）。
 ksp {
-    arg("neton.modules", "system,infra,account,member,payment,platform,gateway")
+    arg("neton.modules", "system,infra,account,member,finance,platform,gateway")
 }
 
-// linuxX64 不用 Kotlin/Native 编译器缓存：debug 链接（单测 / harness）时，缓存里 cryptography-kotlin 预编译的
-// OpenSSL 会被整体链入，与 openssl-kotlin 源码编译的那份符号重复（ld.lld: duplicate symbol OPENSSL_*）。
-// Kotlin 2.4 起旧的 kotlin.native.cacheKind 属性已不再生效，只能用这个 DSL；release 链接本就不走缓存。
-kotlin.linuxX64().binaries.all {
-    @OptIn(org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeCacheApi::class)
-    disableNativeCache(
-        org.jetbrains.kotlin.gradle.plugin.mpp.DisableCacheInKotlinVersion.`2_4_20`,
-        "cryptography-kotlin's prebuilt OpenSSL and openssl-kotlin's OpenSSL collide when linked from caches",
-    )
-}
 
 // KSP 只在一个「生成主机」目标上跑，产物给所有目标共用（生成的是平台无关代码）：
 // Mac 上用 macosArm64，其他主机用 linuxX64 —— Linux 上编不了 Apple 目标，CI / Docker 的 Linux 构建因此不能依赖它。

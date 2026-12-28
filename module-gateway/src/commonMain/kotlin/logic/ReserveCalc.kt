@@ -29,10 +29,10 @@ object ReserveCalc {
      * @param inputUpperBytes 输入上界（字节）；null = 用 requestBody 的字节数
      * @param noOutput 没有输出侧 token 的端点（音频）：不要求输出上限，只按输入预留
      */
-    fun compute(requestBody: String, raw: ModelPrice?, groupRatio: String, inputUpperBytes: Int? = null, noOutput: Boolean = false): Result {
+    fun compute(requestBody: String, raw: ModelPrice?, groupRatio: String, inputUpperBytes: Int? = null, noOutput: Boolean = false, media: Boolean = false): Result {
         if (raw == null) return Result.NoPrice
         // 与扣费同一个实付单价（PricingCalc.charge）：预留是它的上界，口径不同就可能扣得比预留多
-        val price = PricingCalc.scaledPrice(raw, groupRatio)
+        val price = PricingCalc.effectivePrice(raw, groupRatio)
 
         // 按次计价：直接是上界
         price.perRequestPrice?.let { per ->
@@ -44,13 +44,15 @@ object ReserveCalc {
             return Result.Ok(PricingCalc.tokenCost(inputUpper, PricingCalc.parseMicro(price.inputPrice)), estimated = true)
         }
 
-        val outputCap = outputCapOf(requestBody) ?: price.defaultMaxOutputTokens ?: return Result.NoOutputCap
+        val outputCap = (if (media) null else outputCapOf(requestBody)) ?: price.defaultMaxOutputTokens ?: return Result.NoOutputCap
         if (outputCap <= 0) return Result.NoOutputCap
 
         // 输入上界：无 tokenizer → 用 UTF-8 字节数（1 token 通常 ≥1 字节，故字节数是安全上界）
-        val inputUpper = utf8Length(requestBody)
-        // 保守：全部输入按最贵的 fresh input 价计（不假设有 cache 命中折扣）
-        val cost = PricingCalc.tokenCost(inputUpper, PricingCalc.parseMicro(price.inputPrice)) +
+        val inputUpper = inputUpperBytes ?: utf8Length(requestBody)
+        // 分项向上取整时，每个非整数单价最多多出不足 1 μUSD。
+        val rates = listOf(price.inputPrice, price.cacheReadPrice, price.cacheWritePrice).map(PricingCalc::parseMicro)
+        val rounding = (rates.count { it % 1_000_000L != 0L } - 1).coerceAtLeast(0)
+        val cost = PricingCalc.tokenCost(inputUpper, rates.max()) + rounding +
             PricingCalc.tokenCost(outputCap, PricingCalc.parseMicro(price.outputPrice))
         return Result.Ok(cost, estimated = true)
     }

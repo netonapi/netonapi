@@ -147,25 +147,17 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
      * 重试换渠道时状态不回退（CAS 返回 AlreadyDone），但渠道与快照必须刷新为本次真正打的上游——
      * finalize 的成本要按它算，否则记的是没打过的那家的价。
      */
+    // 在发起上游请求前持久化流式标志。无用量断连可直接进入复核，不经过 T3。
     suspend fun markUpstreamStarted(
-        settlementId: String, channelId: Long, pricingSnapshot: String? = null,
+        settlementId: String, channelId: Long, pricingSnapshot: String, upstreamModel: String, stream: Boolean,
     ): TransitionResult {
-        val r = cas(
-            settlementId, from = Settlement.RESERVED, to = Settlement.UPSTREAM_STARTED,
-            extraSet = "channel_id = :cid", extraParams = mapOf("cid" to channelId),
-            downstream = setOf(Settlement.UPSTREAM_STARTED, Settlement.FINALIZE_PENDING, Settlement.FINALIZED),
+        val changed = neton.database.dbContext().execute(
+            "UPDATE gateway_settlements SET status = 'UPSTREAM_STARTED', channel_id = :cid, " +
+                "pricing_snapshot = :snap, upstream_model = :um, stream = :st, lease_owner = NULL, lease_until = 0, attempts = 0 " +
+                "WHERE settlement_id = :sid AND status IN ('RESERVED','UPSTREAM_STARTED')",
+            mapOf("cid" to channelId, "snap" to pricingSnapshot, "um" to upstreamModel, "st" to (if (stream) 1 else 0), "sid" to settlementId),
         )
-        if (pricingSnapshot != null) {
-            neton.database.dbContext().execute(
-                "UPDATE gateway_settlements SET channel_id = :cid, pricing_snapshot = :snap " +
-                    "WHERE settlement_id = :sid AND status = :st",
-                mapOf(
-                    "cid" to channelId, "snap" to pricingSnapshot,
-                    "sid" to settlementId, "st" to Settlement.UPSTREAM_STARTED,
-                ),
-            )
-        }
-        return r
+        return if (changed == 1L) TransitionResult.Applied else TransitionResult.Conflict("reservation")
     }
 
     /**
@@ -183,19 +175,17 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
         upstreamModel: String = "",
         ttfbMs: Long? = null,
         latencyMs: Long? = null,
-        stream: Boolean = false,
         usage: Usage = Usage(),
     ): TransitionResult = cas(
         settlementId, from = Settlement.UPSTREAM_STARTED, to = Settlement.FINALIZE_PENDING,
         extraSet = "usage_json = :u, charged = :c, cost = :co, outcome = :o, terminal_seen = :ts, " +
-            "upstream_model = :um, ttfb_ms = :ttfb, latency_ms = :lat, stream = :st, " +
+            "upstream_model = :um, ttfb_ms = :ttfb, latency_ms = :lat, " +
             "prompt_tokens = :pt, completion_tokens = :ct, cache_read_tokens = :crt, cache_write_tokens = :cwt" +
             (if (channelId != null) ", channel_id = :cid" else ""),
         extraParams = buildMap {
             put("u", usageJson); put("c", charged); put("co", cost)
             put("o", outcome); put("ts", if (terminalSeen) 1 else 0)
             put("um", upstreamModel); put("ttfb", ttfbMs); put("lat", latencyMs)
-            put("st", if (stream) 1 else 0)
             put("pt", usage.promptTokens); put("ct", usage.completionTokens)
             put("crt", usage.cacheReadTokens); put("cwt", usage.cacheWriteTokens)
             if (channelId != null) put("cid", channelId)
@@ -210,26 +200,29 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
      * 失败（连接错/超时/4xx/5xx），此时确知未产生 token 费用，退款安全。
      * **崩溃场景不得走这里**（不知道上游是否已计费），必须由 worker TTL → T9 转人工（见 C2）。
      */
-    suspend fun requestRelease(settlementId: String, from: String = Settlement.RESERVED): TransitionResult = cas(
-        settlementId, from = from, to = Settlement.RELEASE_PENDING,
-        downstream = setOf(Settlement.RELEASE_PENDING, Settlement.RELEASED),
-    )
+    suspend fun requestRelease(settlementId: String, from: String = Settlement.RESERVED, owner: String? = null): TransitionResult {
+        if (from != Settlement.RESERVED && from != Settlement.UPSTREAM_STARTED) return TransitionResult.Conflict(from)
+        return cas(
+            settlementId, from = from, to = Settlement.RELEASE_PENDING, owner = owner,
+            downstream = setOf(Settlement.RELEASE_PENDING, Settlement.RELEASED),
+        )
+    }
 
     /** T9：UPSTREAM_STARTED 超时 → 人工（不自动退款：可能已产生真实费用）。 */
-    suspend fun markManualReview(settlementId: String, from: String, action: String, error: String?): TransitionResult =
+    suspend fun markManualReview(settlementId: String, from: String, action: String, error: String?, owner: String? = null): TransitionResult =
         cas(
-            settlementId, from = from, to = Settlement.MANUAL_REVIEW,
+            settlementId, from = from, to = Settlement.MANUAL_REVIEW, owner = owner,
             extraSet = "retry_action = :ra, last_error = :err",
             extraParams = mapOf("ra" to action, "err" to error?.take(500)),
             downstream = setOf(Settlement.MANUAL_REVIEW),
         )
 
-    /** T7 / T11：留在本状态，累计 attempts 并退避。 */
-    suspend fun scheduleRetry(settlementId: String, status: String, nextRetryAt: Long, error: String?) {
+    /** T7 / T11：留在本状态，退避（领取时已计次）。 */
+    suspend fun scheduleRetry(settlementId: String, status: String, nextRetryAt: Long, error: String?, owner: String) {
         neton.database.dbContext().execute(
-            "UPDATE gateway_settlements SET attempts = attempts + 1, next_retry_at = :n, last_error = :e, " +
-                "lease_owner = NULL, lease_until = 0 WHERE settlement_id = :sid AND status = :st",
-            mapOf("n" to nextRetryAt, "e" to error?.take(500), "sid" to settlementId, "st" to status),
+            "UPDATE gateway_settlements SET next_retry_at = :n, last_error = :e, " +
+                "lease_owner = NULL, lease_until = 0 WHERE settlement_id = :sid AND status = :st AND lease_owner = :owner",
+            mapOf("owner" to owner, "n" to nextRetryAt, "e" to error?.take(500), "sid" to settlementId, "st" to status),
         )
     }
 
@@ -244,13 +237,16 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
         extraSet: String? = null,
         extraParams: Map<String, Any?> = emptyMap(),
         downstream: Set<String> = emptySet(),
+        owner: String? = null,
     ): TransitionResult {
         val sql = buildString {
-            append("UPDATE gateway_settlements SET status = :to")
+            append("UPDATE gateway_settlements SET status = :to, lease_owner = NULL, lease_until = 0")
             if (extraSet != null) { append(", "); append(extraSet) }
             append(" WHERE settlement_id = :sid AND status = :from")
+            if (owner != null) append(" AND lease_owner = :owner")
         }
         val params = buildMap<String, Any?> {
+            if (owner != null) put("owner", owner)
             putAll(extraParams); put("to", to); put("sid", settlementId); put("from", from)
         }
         val n = neton.database.dbContext().execute(sql, params)
@@ -272,79 +268,78 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
         val db = neton.database.dbContext()
         return db.transaction {
             // 锁序 token → account → settlement
-            val s0 = bySid(settlementId) ?: return@transaction TransitionResult.NotFound
-            db.execute("SELECT id FROM gateway_tokens WHERE id = :id FOR UPDATE", mapOf("id" to s0.tokenId))
-            quotaLogic.lockInTx(s0.userId)
-            val s = SettlementTable.oneWhere { Settlement::settlementId eq settlementId }
-                ?: return@transaction TransitionResult.NotFound
+            finalizeInTx(settlementId, leaseOwner)
+        }
+    }
 
-            if (s.status == Settlement.FINALIZED) return@transaction TransitionResult.AlreadyDone
-            if (s.status != Settlement.FINALIZE_PENDING) return@transaction TransitionResult.Conflict(s.status)
-            if (leaseOwner != null && s.leaseOwner != leaseOwner) return@transaction TransitionResult.Conflict("lease")
+    private suspend fun finalizeInTx(settlementId: String, leaseOwner: String?): TransitionResult {
+        val db = neton.database.dbContext()
+        val s = lockSettlement(settlementId) ?: return TransitionResult.NotFound
+        if (s.status == Settlement.FINALIZED) return TransitionResult.AlreadyDone
+        if (s.status != Settlement.FINALIZE_PENDING) return TransitionResult.Conflict(s.status)
+        if (leaseOwner != null && s.leaseOwner != leaseOwner) return TransitionResult.Conflict("lease")
 
-            val charged = s.charged
-            val r = s.reservedAmount
+        check(s.charged >= 0 && s.cost >= 0 && s.reservedAmount >= 0)
+        val charged = s.charged
+        val r = s.reservedAmount
 
-            // ① 释放预留（两处），无论是否有扣款
-            if (r > 0) {
-                db.execute(
-                    "UPDATE gateway_tokens SET quota_reserved = GREATEST(quota_reserved - :r, 0) WHERE id = :tid",
-                    mapOf("r" to r, "tid" to s.tokenId),
-                )
-                quotaLogic.releaseInTx(s.userId, r)
-            }
+        // ① 释放预留（两处），无论是否有扣款
+        releaseReservation(s)
 
-            // ② usage_log（完整维度，与扣款同事务；worker 重放时维度取自 settlement 行）
-            val logId = UsageLogTable.insert(
-                UsageLog(
-                    userId = s.userId, tokenId = s.tokenId, channelId = s.channelId ?: 0,
-                    requestModel = s.requestModel,
-                    upstreamModel = s.upstreamModel.ifEmpty { s.requestModel },
-                    promptTokens = s.promptTokens, completionTokens = s.completionTokens,
-                    cacheReadTokens = s.cacheReadTokens, cacheWriteTokens = s.cacheWriteTokens,
-                    charged = charged, cost = s.cost,
-                    // 归因取自结算行、不重新解析一次：worker 重放时组配置可能已经改了，
-                    // 而这笔钱是按 reserve 当时的组算的，日志必须说清**当时**的归属。
-                    groupCode = s.groupCode, groupSource = s.groupSource,
-                    ttfbMs = s.ttfbMs, latencyMs = s.latencyMs, stream = s.stream,
-                    status = s.outcome ?: Settlement.OUTCOME_OK,
-                )
-            ).id
-
-            // ③ 扣款 + 台账（稳定幂等键；重放插 0 行 → 跳过扣款）
-            if (charged > 0) {
-                quotaLogic.debitInTx(s.userId, -charged, "consume", "settlement:$settlementId")
-                db.execute(
-                    "UPDATE gateway_tokens SET quota_used = quota_used + :c WHERE id = :tid AND deleted = 0",
-                    mapOf("c" to charged, "tid" to s.tokenId),
-                ).let { if (it == 0L) log.warn("finalize: token deleted mid-request sid=$settlementId logId=$logId charged=$charged") }
-            }
-
-            // ④ 超预留告警（outcome 而非状态；按实际入账，不静默截断）
-            val outcome = if (charged > r) {
-                log.error("settlement OVERAGE sid=$settlementId charged=$charged reserved=$r userId=${s.userId}")
-                Settlement.OUTCOME_OVERAGE
-            } else s.outcome
-
-            val n = db.execute(
-                "UPDATE gateway_settlements SET status = :fin, outcome = :o WHERE settlement_id = :sid AND status = :pending",
-                mapOf("fin" to Settlement.FINALIZED, "o" to outcome, "sid" to settlementId, "pending" to Settlement.FINALIZE_PENDING),
+        // ② usage_log（完整维度，与扣款同事务；worker 重放时维度取自 settlement 行）
+        UsageLogTable.insert(
+            UsageLog(
+                userId = s.userId, tokenId = s.tokenId, channelId = s.channelId ?: 0,
+                requestModel = s.requestModel,
+                upstreamModel = s.upstreamModel.ifEmpty { s.requestModel },
+                promptTokens = s.promptTokens, completionTokens = s.completionTokens,
+                cacheReadTokens = s.cacheReadTokens, cacheWriteTokens = s.cacheWriteTokens,
+                charged = charged, cost = s.cost,
+                // 归因取自结算行、不重新解析一次：worker 重放时组配置可能已经改了，
+                // 而这笔钱是按 reserve 当时的组算的，日志必须说清**当时**的归属。
+                groupCode = s.groupCode, groupSource = s.groupSource,
+                ttfbMs = s.ttfbMs, latencyMs = s.latencyMs, stream = s.stream,
+                status = s.outcome ?: Settlement.OUTCOME_OK,
             )
-            if (n == 0L) TransitionResult.Conflict("race") else {
-                // 每次中转一条结构化结算摘要——运营看收入/成本曲线、渠道故障率、单用户消耗的唯一来源
-                // （DEPLOY.md「可观测性」）。worker 重放的结算同样经过这里，与账本一一对应。
-                // 打在最后一条 UPDATE 之后、事务提交之前：提交失败会抛出并由调用方按 error 记录。
-                log.info("settlement.finalized", mapOf(
-                    "sid" to settlementId, "userId" to s.userId, "tokenId" to s.tokenId, "channelId" to s.channelId,
-                    "model" to s.requestModel, "upstreamModel" to s.upstreamModel, "group" to s.groupCode,
-                    "promptTokens" to s.promptTokens, "completionTokens" to s.completionTokens,
-                    "cacheReadTokens" to s.cacheReadTokens, "cacheWriteTokens" to s.cacheWriteTokens,
-                    "charged" to charged, "cost" to s.cost, "reserved" to r,
-                    "ttfbMs" to s.ttfbMs, "latencyMs" to s.latencyMs, "stream" to s.stream,
-                    "outcome" to outcome, "estimated" to s.estimated,
-                ))
-                TransitionResult.Applied
-            }
+        )
+
+        // ③ 扣款 + 台账（稳定幂等键；若待扣状态已有同名流水则回滚，等待复核）
+        if (charged > 0) {
+            val ref = "settlement:$settlementId"
+            val before = quotaLogic.account(s.userId).balance
+            val after = quotaLogic.debitInTx(s.userId, -charged, "consume", ref)
+            check(after == checkedAdd(before, -charged)) { "settlement ledger ref already used: $ref" }
+            db.execute(
+                "UPDATE gateway_tokens SET quota_used = quota_used + :c WHERE id = :tid",
+                mapOf("c" to charged, "tid" to s.tokenId),
+            ).let { if (it == 0L) log.warn("finalize: token deleted mid-request sid=$settlementId charged=$charged") }
+        }
+
+        // ④ 超预留告警（outcome 而非状态；按实际入账，不静默截断）
+        val outcome = if (charged > r) {
+            log.error("settlement OVERAGE sid=$settlementId charged=$charged reserved=$r userId=${s.userId}")
+            Settlement.OUTCOME_OVERAGE
+        } else s.outcome
+
+        val n = db.execute(
+            "UPDATE gateway_settlements SET status = :fin, lease_owner = NULL, lease_until = 0, outcome = :o WHERE settlement_id = :sid AND status = :pending",
+            mapOf("fin" to Settlement.FINALIZED, "o" to outcome, "sid" to settlementId, "pending" to Settlement.FINALIZE_PENDING),
+        )
+        check(n == 1L) { "settlement transition lost" }
+        return run {
+            // 每次中转一条结构化结算摘要——运营看收入/成本曲线、渠道故障率、单用户消耗的唯一来源
+            // （DEPLOY.md「可观测性」）。worker 重放的结算同样经过这里，与账本一一对应。
+            // 打在最后一条 UPDATE 之后、事务提交之前：提交失败会抛出并由调用方按 error 记录。
+            log.info("settlement.finalized", mapOf(
+                "sid" to settlementId, "userId" to s.userId, "tokenId" to s.tokenId, "channelId" to s.channelId,
+                "model" to s.requestModel, "upstreamModel" to s.upstreamModel, "group" to s.groupCode,
+                "promptTokens" to s.promptTokens, "completionTokens" to s.completionTokens,
+                "cacheReadTokens" to s.cacheReadTokens, "cacheWriteTokens" to s.cacheWriteTokens,
+                "charged" to charged, "cost" to s.cost, "reserved" to r,
+                "ttfbMs" to s.ttfbMs, "latencyMs" to s.latencyMs, "stream" to s.stream,
+                "outcome" to outcome, "estimated" to s.estimated,
+            ))
+            TransitionResult.Applied
         }
     }
 
@@ -354,36 +349,152 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
     suspend fun release(settlementId: String, leaseOwner: String? = null): TransitionResult {
         val db = neton.database.dbContext()
         return db.transaction {
-            val s0 = bySid(settlementId) ?: return@transaction TransitionResult.NotFound
-            db.execute("SELECT id FROM gateway_tokens WHERE id = :id FOR UPDATE", mapOf("id" to s0.tokenId))
-            quotaLogic.lockInTx(s0.userId)
-            val s = SettlementTable.oneWhere { Settlement::settlementId eq settlementId }
-                ?: return@transaction TransitionResult.NotFound
+            releaseInTx(settlementId, leaseOwner)
+        }
+    }
 
+    private suspend fun releaseInTx(settlementId: String, leaseOwner: String?): TransitionResult {
+        val db = neton.database.dbContext()
+        val s = lockSettlement(settlementId) ?: return TransitionResult.NotFound
+        if (s.status == Settlement.RELEASED) return TransitionResult.AlreadyDone
+        if (s.status != Settlement.RELEASE_PENDING) return TransitionResult.Conflict(s.status)
+        if (leaseOwner != null && s.leaseOwner != leaseOwner) return TransitionResult.Conflict("lease")
+
+        releaseReservation(s)
+        val n = db.execute(
+            "UPDATE gateway_settlements SET status = :rel, lease_owner = NULL, lease_until = 0 WHERE settlement_id = :sid AND status = :pending",
+            mapOf("rel" to Settlement.RELEASED, "sid" to settlementId, "pending" to Settlement.RELEASE_PENDING),
+        )
+        check(n == 1L) { "settlement transition lost" }
+        return run {
+            // 预留被释放（首字节前失败 / 取消 / TTL）：不计费，但要能看到"占了多少、为何没成"
+            log.info("settlement.released", mapOf(
+                "sid" to settlementId, "userId" to s.userId, "tokenId" to s.tokenId,
+                "model" to s.requestModel, "reserved" to s.reservedAmount, "outcome" to s.outcome,
+            ))
+            TransitionResult.Applied
+        }
+    }
+
+    private suspend fun releaseReservation(s: Settlement) {
+        val db = neton.database.dbContext()
+        val r = s.reservedAmount
+        check(r >= 0)
+        if (r == 0L) return
+        val token = mapOf("tid" to s.tokenId)
+        val remaining = db.fetchAll("SELECT quota_reserved FROM gateway_tokens WHERE id = :tid", token)
+            .firstOrNull()?.longOrNull("quota_reserved")
+        if (remaining != null) {
+            check(remaining >= r) { "token reservation mismatch" }
+            check(db.execute(
+                "UPDATE gateway_tokens SET quota_reserved = quota_reserved - :r WHERE id = :tid",
+                mapOf("r" to r, "tid" to s.tokenId),
+            ) == 1L)
+        }
+        check(quotaLogic.account(s.userId).reservedBalance >= r) { "account reservation mismatch" }
+        quotaLogic.releaseInTx(s.userId, r)
+    }
+
+    private suspend fun lockSettlement(settlementId: String): Settlement? {
+        val db = neton.database.dbContext()
+        val s0 = bySid(settlementId) ?: return null
+        db.execute("SELECT id FROM gateway_tokens WHERE id = :id FOR UPDATE", mapOf("id" to s0.tokenId))
+        quotaLogic.lockInTx(s0.userId)
+        db.execute("SELECT id FROM gateway_settlements WHERE settlement_id = :sid FOR UPDATE", mapOf("sid" to settlementId))
+        val s = SettlementTable.oneWhere { Settlement::settlementId eq settlementId }
+            ?: return null
+
+        return s
+    }
+
+    /** Recheck the deadline and both ledgers under the same locks as a finance decision. */
+    internal suspend fun expireUnmetered(sid: String, owner: String, cutoff: Long): TransitionResult {
+        val db = neton.database.dbContext()
+        return db.transaction {
+            val s = lockSettlement(sid) ?: return@transaction TransitionResult.NotFound
             if (s.status == Settlement.RELEASED) return@transaction TransitionResult.AlreadyDone
-            if (s.status != Settlement.RELEASE_PENDING) return@transaction TransitionResult.Conflict(s.status)
-            if (leaseOwner != null && s.leaseOwner != leaseOwner) return@transaction TransitionResult.Conflict("lease")
+            if (s.leaseOwner != owner || db.fetchAll(
+                    "SELECT id FROM gateway_settlements WHERE settlement_id=:sid AND $EXPIRABLE_REVIEW",
+                    mapOf("sid" to sid, "cutoff" to cutoff),
+                ).isEmpty()) return@transaction TransitionResult.Conflict(s.status)
 
-            val r = s.reservedAmount
-            if (r > 0) {
-                db.execute(
-                    "UPDATE gateway_tokens SET quota_reserved = GREATEST(quota_reserved - :r, 0) WHERE id = :tid",
-                    mapOf("r" to r, "tid" to s.tokenId),
-                )
-                quotaLogic.releaseInTx(s.userId, r)
+            // A partially missing hold must never be funded by a different open request.
+            check(db.fetchAll(
+                """
+                SELECT 1 FROM finance_consumption_accounts a
+                LEFT JOIN gateway_tokens t ON t.id = :tid
+                WHERE a.user_id = :uid AND a.reserved_balance = (
+                    SELECT coalesce(sum(reserved_amount),0) FROM gateway_settlements
+                    WHERE user_id = :uid AND status NOT IN ('FINALIZED','RELEASED'))
+                  AND (t.id IS NULL OR (t.user_id = :uid AND t.quota_reserved = (
+                    SELECT coalesce(sum(reserved_amount),0) FROM gateway_settlements
+                    WHERE token_id = :tid AND status NOT IN ('FINALIZED','RELEASED'))))
+                  AND NOT EXISTS (SELECT 1 FROM finance_consumption_transactions WHERE ref = :ref)
+                """.trimIndent(),
+                mapOf("uid" to s.userId, "tid" to s.tokenId, "ref" to "settlement:$sid"),
+            ).isNotEmpty()) { "reservation or debit mismatch" }
+            check(cas(sid, Settlement.MANUAL_REVIEW, Settlement.RELEASE_PENDING, owner = owner) is TransitionResult.Applied)
+            check(releaseInTx(sid, null) is TransitionResult.Applied)
+            check(db.execute(
+                """INSERT INTO gateway_settlement_reviews (settlement_id, actor_id, action, reason, evidence, charged, cost)
+                   VALUES (:sid, 0, 'RELEASE', 'Unverified charge expired after 60 minutes',
+                           '{"source":"system","policy":"unmetered_timeout_v1"}', 0, 0)""",
+                mapOf("sid" to sid),
+            ) == 1L)
+            TransitionResult.Applied
+        }
+    }
+
+    /** 在同一锁序和事务内完成复核、扣款或释放、审计。重复提交只返回已提交的裁决。 */
+    suspend fun resolve(review: SettlementReview, actor: Long): Settlement {
+        val db = neton.database.dbContext()
+        val sid = review.settlementId
+        fun conflict(): Nothing = throw neton.core.http.HttpException(
+            neton.core.http.NetonErrorCode.OPERATION_CONFLICT, GatewayErrorCodes.SETTLEMENT_REVIEW_CONFLICT,
+        )
+        val reason = review.reason.trim()
+        if (reason.length !in 1..500 || review.action !in setOf(Settlement.ACTION_FINALIZE, Settlement.ACTION_RELEASE))
+            rejectField("review", GatewayErrorCodes.SETTLEMENT_REVIEW_INVALID)
+        val evidence = kotlinx.serialization.json.Json.encodeToString(SettlementReview.serializer(), review.copy(reason = reason))
+        return db.transaction {
+            val s = lockSettlement(sid) ?: conflict()
+            val prior = db.fetchAll(
+                "SELECT evidence FROM gateway_settlement_reviews WHERE settlement_id = :sid", mapOf("sid" to sid),
+            ).firstOrNull()
+            if (prior != null) {
+                if (prior.stringOrNull("evidence") != evidence) conflict()
+                return@transaction s
             }
-            val n = db.execute(
-                "UPDATE gateway_settlements SET status = :rel WHERE settlement_id = :sid AND status = :pending",
-                mapOf("rel" to Settlement.RELEASED, "sid" to settlementId, "pending" to Settlement.RELEASE_PENDING),
-            )
-            if (n == 0L) TransitionResult.Conflict("race") else {
-                // 预留被释放（首字节前失败 / 取消 / TTL）：不计费，但要能看到"占了多少、为何没成"
-                log.info("settlement.released", mapOf(
-                    "sid" to settlementId, "userId" to s.userId, "tokenId" to s.tokenId,
-                    "model" to s.requestModel, "reserved" to r, "outcome" to s.outcome,
-                ))
-                TransitionResult.Applied
+            if (s.status != Settlement.MANUAL_REVIEW) conflict()
+            val charge = review.action == Settlement.ACTION_FINALIZE
+            if (charge && s.retryAction != Settlement.ACTION_FINALIZE) conflict()
+            if (charge && s.usageJson == null) {
+                if (s.endpoint in mediaPaths) conflict()
+                val usage = Usage(review.promptTokens, review.completionTokens, review.cacheReadTokens,
+                    review.cacheWriteTokens, review.promptIncludesCache)
+                val amounts = snapshotPrice(s.pricingSnapshot)?.amounts(usage)
+                    ?: rejectField("usage", GatewayErrorCodes.SETTLEMENT_REVIEW_INVALID)
+                check(db.execute(
+                    "UPDATE gateway_settlements SET usage_json = :u, charged = :rev, cost = :cost, " +
+                        "prompt_tokens = :pt, completion_tokens = :ct, cache_read_tokens = :cr, cache_write_tokens = :cw, " +
+                        "outcome = 'partial' WHERE settlement_id = :sid",
+                    mapOf("sid" to sid, "u" to usageJson(usage), "rev" to amounts.charged, "cost" to amounts.cost,
+                        "pt" to usage.promptTokens, "ct" to usage.completionTokens,
+                        "cr" to usage.cacheReadTokens, "cw" to usage.cacheWriteTokens),
+                ) == 1L)
             }
+            val pending = if (charge) Settlement.FINALIZE_PENDING else Settlement.RELEASE_PENDING
+            check(cas(sid, Settlement.MANUAL_REVIEW, pending) is TransitionResult.Applied)
+            val result = if (charge) finalizeInTx(sid, null) else releaseInTx(sid, null)
+            check(result is TransitionResult.Applied)
+            val done = checkNotNull(bySid(sid))
+            check(db.execute(
+                "INSERT INTO gateway_settlement_reviews (settlement_id, actor_id, action, reason, evidence, charged, cost) " +
+                    "VALUES (:sid, :actor, :act, :reason, :evidence, :rev, :cost)",
+                mapOf("sid" to sid, "actor" to actor, "act" to review.action, "reason" to reason, "evidence" to evidence,
+                    "rev" to if (charge) done.charged else 0L, "cost" to if (charge) done.cost else 0L),
+            ) == 1L)
+            done
         }
     }
 
@@ -393,3 +504,9 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
         return r
     }
 }
+
+
+// Shared by the worker claim and the locked transition. Never waive a persisted charge.
+internal const val EXPIRABLE_REVIEW = """status = 'MANUAL_REVIEW' AND created_at <= :cutoff
+    AND retry_action IN ('FINALIZE','RELEASE') AND usage_json IS NULL AND charged = 0 AND cost = 0
+    AND prompt_tokens = 0 AND completion_tokens = 0 AND cache_read_tokens = 0 AND cache_write_tokens = 0"""

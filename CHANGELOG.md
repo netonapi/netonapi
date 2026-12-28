@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 internal candidate
+
+- Add image editing, resumable video jobs, compatible remix, media metering, Finance settlement and the V037 migration. See the [media guide](docs/releases/1.1.0.md).
+
+## 1.0.1 candidate
+
+- Use the same effective cache rates, tier boundaries and per-item rounding in pricing checks and settlement. Skip loss-making routes before dispatch.
+- Release unmetered review holds 60 minutes after request creation when no charge or cost was recorded and reservations reconcile. Finance can release earlier without a provider invoice. System decisions are audited with actor ID 0. V033 adds atomic, idempotent review decisions and a heartbeat for scheduled recovery.
+- Pin shared builds, restore native tests with published framework packages and update regression fixtures. See the [upgrade and reconciliation guide](docs/releases/1.0.1.md).
+
 ## 1.0.0 — 2026-11-07
 
 First stable release. Release notes: [docs/releases/1.0.0.md](docs/releases/1.0.0.md).

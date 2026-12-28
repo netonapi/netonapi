@@ -6,26 +6,32 @@
 # `context: ..`），且这两个外层目录名是构建契约的一部分：
 #   docker build -f NewGate/netonapi-backend/Dockerfile -t netonapi-backend:latest .
 
-FROM eclipse-temurin:17-jdk AS build
+# 固定 Jammy。新版 Ubuntu 的 tar 在 Apple Silicon 上通过 Rosetta 构建 amd64 时无法解压 Kotlin/Native。
+FROM eclipse-temurin:17-jdk-jammy AS build
 WORKDIR /src
 
 # 镜像内必须复刻宿主布局：settings.gradle.kts 用 `../../Neton/<repo>` 引套件契约与 canonical
 # 模块，所以应用要落在两层深处（/src/NewGate/netonapi-backend），依赖落在同层的 /src/Neton/ 下。
-# 框架、neton-ai 与 geolite4k 从 Maven Central 下载（版本见 gradle.properties），不需要源码。
+# 框架用 Maven Central，未发布的 neton-ai 0.4.0 使用本地源码。
 # 下面七个仓一个都不能少（gateway 模块在本仓 module-gateway/，随本仓一起 COPY）——以 settings.gradle.kts 为准。
+COPY NewGate/netonapi-backend/gradle/embed-migration-resources.gradle.kts /src/Neton/neton/scripts/
+COPY Neton/neton-ai /src/Neton/neton-ai
+COPY Neton/geolite4k /src/Neton/geolite4k
 COPY Neton/neton-application-contract        /src/Neton/neton-application-contract
 COPY Neton/neton-application-module-system   /src/Neton/neton-application-module-system
 COPY Neton/neton-application-module-infra    /src/Neton/neton-application-module-infra
 COPY Neton/neton-application-module-account  /src/Neton/neton-application-module-account
 COPY Neton/neton-application-module-member   /src/Neton/neton-application-module-member
-COPY Neton/neton-application-module-payment  /src/Neton/neton-application-module-payment
+COPY Neton/neton-application-module-finance  /src/Neton/neton-application-module-finance
 COPY Neton/neton-application-module-platform /src/Neton/neton-application-module-platform
 COPY NewGate/netonapi-backend                         /src/NewGate/netonapi-backend
 
 WORKDIR /src/NewGate/netonapi-backend
 # libcurl 头文件：SMTP 发信（smtps / STARTTLS）通过 cinterop 调系统 libcurl；运行镜像的 curl 包自带 libcurl4
-RUN apt-get update && apt-get install -y --no-install-recommends libcurl4-openssl-dev && rm -rf /var/lib/apt/lists/*
-RUN ./gradlew :application:linkReleaseExecutableLinuxX64 --no-daemon
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libcurl4-openssl-dev xz-utils && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
+    --mount=type=cache,target=/root/.konan,sharing=locked \
+    ./gradlew :application:linkReleaseExecutableLinuxX64 --no-daemon -Pneton.database.driver=postgres
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \

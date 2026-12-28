@@ -29,7 +29,30 @@ internal object ApplicationMigrationSources {
      */
     fun collect(modules: List<ModuleInitializer>, dialect: MigrationDialect): List<MigrationSource> {
         val sorted = topologicalSort(modules)
-        return sorted.flatMap { it.migrations() }.filter { it.dialect == dialect }
+        val sources = sorted.flatMap { it.migrations() }.filter { it.dialect == dialect }
+        return orderFinanceUpgrade(sources)
+    }
+
+    // Finance retains the payment history ID. Gateway V031/V035 use the original
+    // table names. Replay the same boundary on fresh and upgraded databases,
+    // without changing any previously recorded SQL or checksums.
+    internal fun orderFinanceUpgrade(sources: List<MigrationSource>): List<MigrationSource> {
+        val payment = sources.singleOrNull { it.moduleId == "payment" } ?: return sources
+        val gateway = sources.singleOrNull { it.moduleId == "gateway" } ?: return sources
+        val (baseline, upgrade) = payment.scripts.partition { it.version.toInt() <= 3 }
+        if (upgrade.isEmpty()) return sources
+        val (legacy, current) = gateway.scripts.partition { it.version.toInt() <= 35 }
+        return sources.flatMap { source ->
+            when (source) {
+                payment -> listOf(payment.copy(scripts = baseline))
+                gateway -> listOf(
+                    gateway.copy(scripts = legacy),
+                    payment.copy(scripts = upgrade),
+                    gateway.copy(scripts = current),
+                )
+                else -> listOf(source)
+            }
+        }.filter { it.scripts.isNotEmpty() }
     }
 
     /**

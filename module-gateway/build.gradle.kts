@@ -4,10 +4,10 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-// Kotlin 版本下限 2.4.20：低于它（包括 2.4.20 的 Beta / RC）直接拒绝编译。
+// Kotlin 版本下限 2.5.0：低于它（包括 2.5.0 的 Beta / RC）直接拒绝编译。
 // Neton 各仓走同一条 Kotlin 线 —— 混用时 K/N klib 与 KSP 产物会以很难看懂的方式失败。
 run {
-    val required = KotlinVersion(2, 4, 20)
+    val required = KotlinVersion(2, 5, 0)
     val actual = org.jetbrains.kotlin.gradle.plugin.getKotlinPluginVersion(logger)
     val parts = actual.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 } + listOf(0, 0, 0)
     val parsed = KotlinVersion(parts[0], parts[1], parts[2])
@@ -41,10 +41,7 @@ val netonDir = rootDir.resolve("../../Neton")
 
 kotlin {
     listOf(macosArm64(), linuxX64(), linuxArm64(), mingwX64()).forEach { target ->
-        val coreInterop = netonDir.resolve("neton/neton-core/build/nativeInterop/${target.name}").absolutePath
         target.binaries.forEach { binary ->
-            binary.linkerOpts.add("-L$coreInterop")
-            binary.linkerOpts.add("-lenv")
             if (target.konanTarget.family.isAppleFamily) {
                 appleSwiftLibDir?.let { binary.linkerOpts.add("-L$it") }
             }
@@ -59,7 +56,7 @@ kotlin {
         commonMain {
             dependencies {
                 implementation("com.netonstream.app:module-system")
-                implementation("com.netonstream.app:module-payment")
+                implementation("com.netonstream.app:module-finance")
                 implementation("com.netonstream:neton-core")
                 implementation("com.netonstream:neton-routing")
                 implementation("com.netonstream:neton-security")
@@ -138,4 +135,4 @@ val ngMigrationDialect = when (val d = ((project.findProperty("neton.database.dr
 extra["neton.migration.moduleId"] = "gateway"
 extra["neton.migration.dialects"] = listOf(ngMigrationDialect)
 extra["neton.migration.sqlSourceDir"] = file("sql")
-apply(from = netonDir.resolve("neton/scripts/embed-migration-resources.gradle.kts"))
+apply(from = rootProject.file("gradle/embed-migration-resources.gradle.kts"))

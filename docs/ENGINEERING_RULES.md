@@ -1,7 +1,7 @@
 # neton-application 开发硬规范 v1
 
 > 状态：立即生效
-> 适用范围：`neton-application`、`neton-application-module-account`、`neton-application-module-member`、`neton-application-module-payment`、`neton-application-module-platform`、`neton-application-admin`
+> 适用范围：`neton-application`、`neton-application-module-account`、`neton-application-module-member`、`neton-application-module-finance`、`neton-application-module-platform`、`neton-application-admin`
 > 目标：把业务项目中反复出现的问题收敛成统一规则，反向打磨 Neton 框架与脚手架
 
 ---
@@ -127,7 +127,7 @@
 
 改 public symbol 前，至少 grep 这些仓：
 - `netonapi-backend`（当前发行版仓，目录名与 GitHub `netonapi/netonapi-backend` 一致）
-- `neton-application-module-{system,infra,member,payment,platform,gateway}`（canonical 通用模块，本发行版六个全装配）
+- `neton-application-module-{system,infra,member,finance,platform,gateway}`（canonical 通用模块，本发行版六个全装配）
 - `neton` / `geolite4k`（框架与 included build）
 - 同一 base 的其它下游发行版 fork（若有）
 
@@ -188,7 +188,7 @@
 - `module-infra`：配置、文件、任务、API 日志、基础设施能力。
 - `module-account`：账号域（身份、认证、资料、手机 / 邮箱 / 密码）。
 - `module-member`：会员成长域（等级、积分、签到、邀请、分组），依赖 account。
-- `module-payment`：支付域。
+- `module-finance`：支付域。
 - `module-platform`：开放平台域。
 
 ### 4.2 模块边界

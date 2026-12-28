@@ -29,10 +29,19 @@ object GeminiAdapter : ProtocolAdapter {
     override fun extractUsage(responseBody: String): Usage? {
         val obj = runCatching { json.parseToJsonElement(responseBody).jsonObject }.getOrNull() ?: return null
         val u = obj["usageMetadata"] as? JsonObject ?: return null
-        return Usage(
-            promptTokens = u["promptTokenCount"]?.jsonPrimitive?.intOrNull ?: 0,
-            completionTokens = u["candidatesTokenCount"]?.jsonPrimitive?.intOrNull ?: 0,
-        )
+        return meter(u)
+    }
+
+    private fun meter(u: JsonObject): Usage {
+        fun count(key: String): Int {
+            val value = u[key] ?: return 0
+            return (value as? JsonPrimitive)?.intOrNull ?: -1
+        }
+        val candidates = count("candidatesTokenCount")
+        val thoughts = count("thoughtsTokenCount")
+        val total = candidates.toLong() + thoughts
+        if (candidates < 0 || thoughts < 0 || total > Int.MAX_VALUE) return Usage(-1)
+        return Usage(count("promptTokenCount"), total.toInt(), count("cachedContentTokenCount"))
     }
 
     override fun streamUsageAccumulator(requestBody: String): StreamUsageAccumulator = object : StreamUsageAccumulator {
@@ -46,10 +55,7 @@ object GeminiAdapter : ProtocolAdapter {
                 if (data.isEmpty() || data == "[DONE]") continue
                 val obj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
                 (obj["usageMetadata"] as? JsonObject)?.let {
-                    last = Usage(
-                        promptTokens = it["promptTokenCount"]?.jsonPrimitive?.intOrNull ?: 0,
-                        completionTokens = it["candidatesTokenCount"]?.jsonPrimitive?.intOrNull ?: 0,
-                    )
+                    last = meter(it)
                 }
                 // 终态 finishReason（STOP/MAX_TOKENS/SAFETY 等非空）= 该 candidate 终止；需期望的全部 candidate 都终止
                 (obj["candidates"] as? JsonArray)?.forEach { c ->

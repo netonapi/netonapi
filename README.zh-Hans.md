@@ -12,8 +12,8 @@ NetonAPI 是一个自托管的 LLM API 网关：自己签发一套 Key，背后�
 
 | | |
 |---|---|
-| 语言 | Kotlin 2.4.20（Multiplatform） |
-| 构建 | Gradle 8.14.4 + KSP 2.3.12 |
+| 语言 | Kotlin 2.5.0（Multiplatform） |
+| 构建 | Gradle 8.14.4 + KSP 2.3.14 |
 | 运行形态 | Kotlin/Native 静态可执行文件（`application.kexe`），无 JVM |
 | 存储 | PostgreSQL（计费、账本、渠道）· Redis（可选：跨实例共享限流） |
 | 默认端口 | `8800` |
@@ -66,7 +66,7 @@ NetonAPI 不是在 one-api / new-api 上改出来的分支，而是从**运营�
 | **接入协议** | OpenAI（Chat、Responses）、Anthropic、Gemini 原生入口，**任意方向互转**（工具调用、图片、thinking、缓存用量保真） | OpenAI Chat、Responses、Anthropic、Gemini 四种文本协议互转；另有 Realtime WebSocket | 统一为 OpenAI 格式 |
 | **上游类型** | OpenAI 兼容站、Azure OpenAI、Anthropic、Gemini、AWS Bedrock、Vertex AI | 数十种，含国内外厂商 | 30 余家国内外厂商 |
 | **渠道容错** | 优先级 + 权重；失败自动换渠道；上游说「没有这个模型」时换渠道而不是报错给用户；Key 自动停用与冷却；定时测速 | 优先级 + 权重、重试、渠道亲和、多 Key | 负载均衡、失败重试、按成功率自动禁用 |
-| **任务类接口**（Midjourney、视频等） | 暂不支持 | 支持（JS 插件扩展） | 不支持 |
+| **任务类接口**（Midjourney、视频等） | 支持视频任务及兼容渠道 remix | 支持（JS 插件扩展） | 不支持 |
 | **运营权限** | 菜单与按钮级权限，预置网关运营 / 财务 / 客服 / 只读四个角色 | 细粒度权限 | 管理员 / 超级管理员 |
 | **用户登录** | 账号密码、手机验证码（需配短信）、邮箱找回密码 | OAuth / OIDC、Passkey、两步验证 | 邮箱、GitHub、飞书、微信公众号 |
 | **充值** | 管理员手动充值、兑换码、在线支付（支付宝、四方支付，可扩展）；支付密钥只写不读 | 兑换码、易支付、Stripe、订阅 | 兑换码、充值链接 |
@@ -83,12 +83,13 @@ new-api、one-api 两列依据各自公开的 README 与文档整理（2026-11�
 ```
 projects/
 ├── Neton/
+│   ├── geolite4k/
 │   ├── neton-application-contract/         # 模块间契约
 │   ├── neton-application-module-system/
 │   ├── neton-application-module-infra/
 │   ├── neton-application-module-account/
 │   ├── neton-application-module-member/
-│   ├── neton-application-module-payment/
+│   ├── neton-application-module-finance/
 │   └── neton-application-module-platform/
 └── <workspace>/                            # Gradle 不关心这层叫什么…
     └── netonapi-backend/                   # ← 本仓
@@ -96,9 +97,9 @@ projects/
 ```
 
 契约与模块是以**源码子项目**方式引入的（`include(...)` + `projectDir`），每个仓保留自己的
-`settings.gradle.kts`，仍可独立构建。Neton 框架、`neton-ai` 与 `geolite4k` 从 Maven Central 下载，
-版本见 `gradle.properties`（`netonVersion`、`netonAiVersion`、`geolite4kVersion`）。要联调尚未发布的框架改动，
-把 `neton`、`neton-ai`、`geolite4k` 检出到 `Neton/` 下并加 `-Pnetonapi.frameworkSource=true`，改用源码 composite build。
+`settings.gradle.kts`，仍可独立构建。GeoLite4K 按锁定的提交从源码编译。Neton 1.2.0-beta.1 从 Maven Central 下载，neton-ai 0.2.0 使用 Neton/neton-ai 锁定源码，详见[多模态指南](docs/releases/1.1.0.md)。
+版本见 `gradle.properties`（`netonVersion`、`netonAiVersion`）。要联调尚未发布的框架改动，
+把 `neton`、`neton-ai` 检出到 `Neton/` 下并加 `-Pnetonapi.frameworkSource=true`，改用源码 composite build。
 
 ### 构建前提
 
@@ -158,7 +159,7 @@ Kotlin/Native 的测试任务只能在架构匹配的宿主上运行——Apple 
 KSP 生成 `GeneratedApplicationModules`，`migrate` 子命令、启动 precheck 与 `serve` 三处共用，
 所以增删模块是两行改动（一个依赖 + 一个 id），不会出现三份列表各自漂移。
 
-`system` · `infra` · `account` · `member` · `payment` · `platform` · `gateway`
+`system` · `infra` · `account` · `member` · `finance` · `platform` · `gateway`
 
 ## 测试
 

@@ -17,6 +17,6 @@ fun Channel.apiBase(): String {
     return when (type) {
         "openai_compatible", "anthropic" -> b.removeSuffix("/v1")
         "gemini" -> b.removeSuffix("/v1beta").removeSuffix("/v1")
-        else -> b
+        else -> vendors[type]?.let { b.removeSuffix(it.chatBase) } ?: b
     }
 }
