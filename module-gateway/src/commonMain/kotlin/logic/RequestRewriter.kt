@@ -3,7 +3,7 @@ package logic
 import kotlinx.serialization.json.*
 import model.Channel
 
-data class Rewritten(val body: String, val requestModel: String, val upstreamModel: String, val stream: Boolean)
+data class Rewritten(val body: String, val requestModel: String, val upstreamModel: String, val stream: Boolean, val hideUsage: Boolean = false)
 
 /**
  * 同协议最小侵入改写（spec 决策 A）：只动 model / 合并 param_override / 流式补 include_usage，
@@ -18,13 +18,13 @@ object RequestRewriter {
         return buildJsonObject { obj.forEach { (k, v) -> put(k, v) }; put("stream", JsonPrimitive(true)) }.toString()
     }
 
-    /** 给已是 OpenAI 格式的 body 注入 stream_options.include_usage（若无）。 */
+    /** 给已是 OpenAI 格式的 body 注入 stream_options.include_usage（内部计量优先）。 */
     fun injectIncludeUsage(openaiBody: String): String {
         val obj = json.parseToJsonElement(openaiBody).jsonObject
-        if (obj.containsKey("stream_options")) return openaiBody
+        val options = obj["stream_options"] as? JsonObject
         return buildJsonObject {
             obj.forEach { (k, v) -> put(k, v) }
-            put("stream_options", buildJsonObject { put("include_usage", JsonPrimitive(true)) })
+            put("stream_options", JsonObject(options.orEmpty() + ("include_usage" to JsonPrimitive(true))))
         }.toString()
     }
 
@@ -45,10 +45,10 @@ object RequestRewriter {
             obj.forEach { (k, v) -> put(k, v) }
             put("model", JsonPrimitive(upstreamModel))
             override?.forEach { (k, v) -> put(k, v) }
-            if (injectStreamOptions && stream && !obj.containsKey("stream_options")) {
-                put("stream_options", buildJsonObject { put("include_usage", JsonPrimitive(true)) })
-            }
         }
-        return Rewritten(body = merged.toString(), requestModel = requestModel, upstreamModel = upstreamModel, stream = stream)
+        val meter = injectStreamOptions && stream
+        val hide = (obj["stream_options"] as? JsonObject)?.get("include_usage") == JsonPrimitive(false)
+        val body = if (meter) injectIncludeUsage(ensureStream(merged.toString())) else merged.toString()
+        return Rewritten(body, requestModel, upstreamModel, stream, meter && hide)
     }
 }

@@ -145,7 +145,7 @@ internal class MediaTasks(private val ledger: SettlementLogic) {
             when (job.state) {
                 "completed" -> {
                     val meter = Json.decodeFromJsonElement<MediaMeter>(Json.parseToJsonElement(t.s.pricingSnapshot).jsonObject.getValue("media"))
-                    complete(t.s,meter,imageCount(checkNotNull(result)),UsageExtractor.fromJson(result))
+                    complete(t.s,meter,imageCount(checkNotNull(result)),UsageExtractor.fromJson(result), proof = MeterEvidence(t.protocol))
                 }
                 "failed","cancelled" -> ledger.requestRelease(t.sid,Settlement.UPSTREAM_STARTED)
             }
@@ -317,15 +317,22 @@ internal class MediaTasks(private val ledger: SettlementLogic) {
                 val meter = Json.decodeFromJsonElement<MediaMeter>(Json.parseToJsonElement(t.s.pricingSnapshot).jsonObject.getValue("media"))
                 val count = if (meter.unit != "SECOND") 1 else seconds?.toInt()?.takeIf { it.toDouble() == seconds } ?: 0
                 val usage = if (meter.videoTokens) seedanceUsage(rawUsage) else Usage()
-                complete(t.s, meter, count, usage, seconds, missing)
+                complete(t.s, meter, count, usage, seconds, missing, MeterEvidence(t.protocol))
             } else ledger.requestRelease(sid, Settlement.UPSTREAM_STARTED)
         }
         if (status.terminal) settle(sid)
     }
 
-    suspend fun complete(s: Settlement, meter: MediaMeter, quantity: Int, usage: Usage?, seconds: Double? = null, missing: Boolean = false) {
+    suspend fun complete(s: Settlement, meter: MediaMeter, quantity: Int, usage: Usage?, seconds: Double? = null, missing: Boolean = false,
+                         proof: MeterEvidence, deliver: (suspend () -> Unit)? = null) {
+        proof.terminal = true
+        proof.source = "MEDIA"
+        proof.received = quantity > 0 && (!meter.videoTokens || usage != null)
+        proof.observeBytes = deliver != null
         val amount = runCatching { meter.amounts(checkNotNull(snapshotPrice(s.pricingSnapshot)), usage, quantity) }.getOrNull()
         if (amount == null) {
+            proof.stage = "METERING"
+            proof.save(s.settlementId)
             ledger.markManualReview(s.settlementId, Settlement.UPSTREAM_STARTED, Settlement.ACTION_RELEASE, "unverified media quantity")
             return
         }
@@ -338,9 +345,23 @@ internal class MediaTasks(private val ledger: SettlementLogic) {
             else -> null
         }
         if (failure != null) {
+            proof.stage = "MEDIA_VALIDATION"
+            proof.save(s.settlementId)
             ledger.releaseUndelivered(s.settlementId, evidence, amount.cost, failure)
             return
         }
+        try {
+            deliver?.invoke()
+        } catch (e: Throwable) {
+            proof.stage = "WRITE"
+            proof.origin = if (isDownstreamDisconnect(e)) "DOWNSTREAM" else "GATEWAY"
+            dbContext().transaction {
+                proof.save(s.settlementId)
+                ledger.releaseUndelivered(s.settlementId, evidence, amount.cost, "image delivery failed")
+            }
+            throw e
+        }
+        proof.save(s.settlementId)
         ledger.markFinalizePending(s.settlementId, evidence, amount.charged, amount.cost,
             "ok", true, s.channelId, s.upstreamModel, latencyMs = nowMs() - (s.createdAt ?: nowMs()), usage = u)
     }

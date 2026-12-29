@@ -348,7 +348,7 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
     }
 
     private suspend fun insertUsage(s: Settlement, charged: Long) {
-        UsageLogTable.insert(
+        val logId = UsageLogTable.insert(
             UsageLog(
                 userId = s.userId, tokenId = s.tokenId, channelId = s.channelId ?: 0,
                 requestModel = s.requestModel,
@@ -362,7 +362,11 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
                 ttfbMs = s.ttfbMs, latencyMs = s.latencyMs, stream = s.stream,
                 status = s.outcome ?: Settlement.OUTCOME_OK,
             )
-        )
+        ).id
+        check(neton.database.dbContext().execute("""INSERT INTO gateway_meter_evidence(sid,log_id)
+            VALUES (:sid,:lid) ON CONFLICT (sid) DO UPDATE SET log_id=excluded.log_id
+            WHERE gateway_meter_evidence.log_id IS NULL""",
+            mapOf("sid" to s.settlementId,"lid" to logId)) == 1L)
     }
 
     private suspend fun releaseInTx(settlementId: String, leaseOwner: String?): TransitionResult {
@@ -505,7 +509,7 @@ class SettlementLogic(private val log: Logger, private val quotaLogic: QuotaLogi
                 "INSERT INTO gateway_settlement_reviews (settlement_id, actor_id, action, reason, evidence, charged, cost) " +
                     "VALUES (:sid, :actor, :act, :reason, :evidence, :rev, :cost)",
                 mapOf("sid" to sid, "actor" to actor, "act" to review.action, "reason" to reason, "evidence" to evidence,
-                    "rev" to if (charge) done.charged else 0L, "cost" to if (charge) done.cost else 0L),
+                    "rev" to if (charge) done.charged else 0L, "cost" to if (charge || done.outcome == "undelivered") done.cost else 0L),
             ) == 1L)
             done
         }

@@ -38,6 +38,16 @@ class SettlementController(
     private val settlementLogic: SettlementLogic,
 ) {
 
+    @Get("/metering")
+    @Permission("gateway:settlement:query")
+    suspend fun metering(@Query before: Long = 0L, @Query filter: String = "pending", @Query orderId: Long = 0L): logic.MeterReport =
+        logic.meterReport(before, filter, orderId)
+
+    @Post("/metering/decision")
+    @Permission("gateway:settlement:resolve")
+    suspend fun decision(@Body request: logic.MeterDecision, identity: neton.core.interfaces.Identity): Boolean =
+        logic.decideMeter(request, identity.id.toLong())
+
     @Get("/media")
     @Permission("gateway:settlement:query")
     suspend fun media(): List<MediaRow> = MediaTasks(settlementLogic).recent()

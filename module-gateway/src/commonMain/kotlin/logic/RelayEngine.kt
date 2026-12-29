@@ -427,7 +427,7 @@ class RelayEngine(
                 if (!retryable && err is HttpClientError.Http) {
                     // 其它 4xx 是请求本身的问题（参数不对等），原样回给用户，不计 Key 失败
                     recordLog(token, channel, rewritten, Usage(), group, groupSource, startMs, status = "error", errorCode = "upstream_${err.statusCode}", ttfbMs = null)
-                    releaseObserved()
+                    releaseObserved(true)
                     respondRaw(ctx, err.statusCode, err.body?.let { transform.errorBodyFor(it, err.statusCode) } ?: inbound.errorBody("upstream_error", "upstream error ${err.statusCode}"))
                     return
                 }
@@ -659,7 +659,7 @@ class RelayEngine(
             }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
           catch (_: IllegalArgumentException) {
-            releaseObserved()
+            releaseObserved(true)
             respondError(ctx, transform.inbound, 400, "unsupported_parameters", "invalid provider parameters")
             return RelayOutcome.PARTIAL
         }
@@ -681,7 +681,7 @@ class RelayEngine(
                 val credential = if (protocol == "video_vertex") logic.protocol.vertex.VertexAuth.bearer(apiKey) else apiKey
                 VideoWire(protocol, meter?.kling?.version ?: rewritten.upstreamModel).submit(channel.apiBase(), credential, checkNotNull(payload))
             } catch (_: IllegalArgumentException) {
-                releaseObserved()
+                releaseObserved(true)
                 respondError(ctx, transform.inbound, 400, "unsupported_video_parameters", "invalid video input")
                 return RelayOutcome.PARTIAL
             }
@@ -718,8 +718,23 @@ class RelayEngine(
             val ttfb = now() - startMs
             ctx.response.status = HttpStatus.OK
             ctx.response.contentType = contentType ?: "application/octet-stream"
-            ctx.response.write(total)
-            bill(token, channel, rewritten, extras.requestUsage, group, groupSource, startMs, ttfb)
+            val proof = MeterEvidence(upstream.id).apply {
+                terminal = true
+                this.upstream = total.size.toLong()
+                source = "REQUEST_ESTIMATE"
+            }
+            try {
+                ctx.response.write(total)
+                proof.downstream = total.size.toLong()
+            } catch (e: Throwable) {
+                proof.stage = "WRITE"
+                proof.origin = "DOWNSTREAM"
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    bill(token, channel, rewritten, extras.requestUsage, group, groupSource, startMs, ttfb, "partial", proof)
+                }
+                throw e
+            }
+            bill(token, channel, rewritten, extras.requestUsage, group, groupSource, startMs, ttfb, proof = proof)
             return RelayOutcome.SUCCESS
         }
 
@@ -735,7 +750,7 @@ class RelayEngine(
             if (res.statusCode !in 200..299) {
                 // 其它 4xx 是请求本身的问题（参数不对等），原样回给用户，不计 Key 失败
                 recordLog(token, channel, rewritten, Usage(), group, groupSource, startMs, "error", "upstream_${res.statusCode}", null)
-                releaseObserved()
+                releaseObserved(true)
                 respondRaw(ctx, res.statusCode, transform.errorBodyFor(res.body, res.statusCode))  // 同协议原样、跨协议改写（擦除 headers）
                 return RelayOutcome.PARTIAL  // 上游语义错误：终态，不当 Key 成功
             }
@@ -800,29 +815,57 @@ class RelayEngine(
                         val count = runCatching { imageCount(responseBody) }.getOrDefault(0)
                         val current = checkNotNull(settlementLogic.bySid(sid))
                         val usage = if (native != null) UsageExtractor.fromJson(responseBody) else upstream.extractUsage(responseBody)
-                        tasks.complete(current, checkNotNull(meter), count, usage)
+                        val proof = MeterEvidence(upstream.id).apply {
+                            this.upstream = res.body.encodeToByteArray().size.toLong()
+                            requestId = res.headers["x-request-id"] ?: res.headers["request-id"]
+                        }
+                        try {
+                            tasks.complete(current, checkNotNull(meter), count, usage, proof = proof) {
+                                val out = transform.transformResponseBody(responseBody)
+                                require(out.isNotBlank())
+                                respondRaw(ctx, 200, out)
+                                proof.downstream = out.encodeToByteArray().size.toLong()
+                            }
+                        } catch (e: Throwable) {
+                            tasks.settle(sid)
+                            throw e
+                        }
                         tasks.settle(sid)
                         if (usage != null) rateLimiter.recordTokens(token.id, usage.promptTokens + usage.completionTokens, now())
-                        if (settlementLogic.bySid(sid)?.status != model.Settlement.FINALIZED) null else transform.transformResponseBody(responseBody)
+                        if (proof.downstream > 0) responseBody else null
                     }
                 }
                 if (response == null) {
                     respondError(ctx, transform.inbound, 502, "invalid_media_response", "invalid media response")
                     return RelayOutcome.PARTIAL
                 }
-                respondRaw(ctx, 200, extras.nativeVideo?.let { NativeVideo.response(it, response) } ?: response)
+                if (path == VIDEO_PATH) respondRaw(ctx, 200, extras.nativeVideo?.let { NativeVideo.response(it, response) } ?: response)
                 return RelayOutcome.SUCCESS
             }
-            val usage = upstream.extractUsage(responseBody) ?: extras.requestUsage  // usage 从上游原生响应提取；没有就用请求侧估的
-            if (multipart != null) {
-                // 转写结果按上游的内容类型回（response_format=text 时是纯文本，不是 JSON）
-                respondRaw(ctx, 200, responseBody, res.headers["Content-Type"] ?: res.headers["content-type"])
-            } else {
-                val out = transform.transformResponseBody(responseBody)  // body 按需转协议
-                transform.signatureVault?.let { v -> runCatching { v.flush() }.onFailure { log.warn("signature vault flush failed: ${it.message}") } }
-                respondRaw(ctx, 200, out)
+            val measured = upstream.extractUsage(responseBody)
+            val usage = measured ?: extras.requestUsage
+            val proof = MeterEvidence(upstream.id).apply {
+                received = measured != null
+                source = if (measured == null && usage != null) "REQUEST_ESTIMATE" else "UPSTREAM"
+                terminal = true
+                this.upstream = res.body.encodeToByteArray().size.toLong()
+                requestId = res.headers["x-request-id"] ?: res.headers["request-id"]
             }
-            bill(token, channel, rewritten, usage, group, groupSource, startMs, ttfb)
+            try {
+                val out = if (multipart != null) responseBody else transform.transformResponseBody(responseBody)
+                transform.signatureVault?.let { v -> runCatching { v.flush() }.onFailure { log.warn("signature vault flush failed") } }
+                if (multipart != null) respondRaw(ctx, 200, out, res.headers["Content-Type"] ?: res.headers["content-type"])
+                else respondRaw(ctx, 200, out)
+                proof.downstream = out.encodeToByteArray().size.toLong()
+            } catch (e: Throwable) {
+                proof.stage = "WRITE"
+                proof.origin = if (isDownstreamDisconnect(e)) "DOWNSTREAM" else "GATEWAY"
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    bill(token, channel, rewritten, usage, group, groupSource, startMs, ttfb, "partial", proof)
+                }
+                throw e
+            }
+            bill(token, channel, rewritten, usage, group, groupSource, startMs, ttfb, proof = proof)
             return RelayOutcome.SUCCESS
         }
 
@@ -842,6 +885,8 @@ class RelayEngine(
         signatureVault: ThoughtSignatureVault? = null,
     ): RelayOutcome = kotlinx.coroutines.coroutineScope {
         // producer 捕获上游异常存入 openError（不外抛，避免 cancel scope 抢占我们的重试异常）
+        val proof = MeterEvidence(upstreamAdapter.id)
+        val hide = if (rewritten.hideUsage) HideUsage() else null
         var openError: Throwable? = null
         val chunks = this@coroutineScope.produce<String>(capacity = 1) {
             // 增量 UTF-8 解码：跨 chunk 被拆开的多字节字符（中文/emoji）不再逐块 decodeToString 产生替换字符。
@@ -852,11 +897,13 @@ class RelayEngine(
                 client.stream(request).collect { chunk ->
                     when (chunk) {
                         is HttpClientStreamChunk.Bytes -> {
+                            proof.upstream += chunk.bytes.size
                             val s = if (frames != null) frames.feed(chunk.bytes) else utf8.decode(chunk.bytes)
                             if (s.isNotEmpty()) send(s)
                         }
-                        is HttpClientStreamChunk.Text -> { val s = if (frames != null) frames.feed(chunk.text.encodeToByteArray()) else chunk.text; if (s.isNotEmpty()) send(s) }
-                        is HttpClientStreamChunk.Start, is HttpClientStreamChunk.End -> {}
+                        is HttpClientStreamChunk.Text -> { proof.upstream += chunk.text.encodeToByteArray().size; val s = if (frames != null) frames.feed(chunk.text.encodeToByteArray()) else chunk.text; if (s.isNotEmpty()) send(s) }
+                        is HttpClientStreamChunk.Start -> proof.requestId = chunk.headers["x-request-id"] ?: chunk.headers["request-id"]
+                        is HttpClientStreamChunk.End -> {}
                     }
                 }
                 val tail = if (frames != null) frames.finish() else utf8.flush(); if (tail.isNotEmpty()) send(tail)
@@ -881,17 +928,23 @@ class RelayEngine(
         ctx.response.header("Cache-Control", "no-cache")
         ctx.response.header("X-Accel-Buffering", "no")
         var aborted = false
-        var billed = false
         try {
             ctx.response.stream {
+                suspend fun emit(text: String) {
+                    val visible = hide?.feed(text) ?: text
+                    if (visible.isNotEmpty()) {
+                        writeChunk(visible)
+                        proof.downstream += visible.encodeToByteArray().size
+                    }
+                }
                 suspend fun writeOut(text: String) {
                     accumulator.feed(text)  // 始终喂上游原文用于计费
                     if (streamTransformer != null) {
                         val c = streamTransformer.feed(text)
                         // 签名状态引用必须先落库，客户端才可能看到它（见 ThoughtSignatureVault.flush）
                         signatureVault?.let { v -> runCatching { v.flush() }.onFailure { log.warn("signature vault flush failed: ${it.message}") } }
-                        if (c.isNotEmpty()) writeChunk(c)
-                    } else writeChunk(text)
+                        if (c.isNotEmpty()) emit(c)
+                    } else emit(text)
                 }
                 firstResult.getOrNull()?.let { writeOut(it) }  // 空流（首块即 close 无异常）则跳过
                 for (text in chunks) writeOut(text)             // producer 捕获错误，此处仅正常收流
@@ -908,22 +961,33 @@ class RelayEngine(
                     }
                     else -> streamTransformer?.finish()?.let {
                         signatureVault?.let { v -> runCatching { v.flush() }.onFailure { e -> log.warn("signature vault flush failed: ${e.message}") } }
-                        if (it.isNotEmpty()) writeChunk(it)
+                        if (it.isNotEmpty()) emit(it)
                     }
                 }
             }
         } catch (e: Throwable) {
-            // 先停 producer：否则下游不再消费、producer 填满缓冲后永久挂在 send()，coroutineScope 等它导致请求不结束。
-            chunks.cancel()
-            // 响应已提交无法重试；尽力结算 partial（NonCancellable 防 cancelled 协程里 bill 的 DB 挂起立即丢账）。
-            if (!billed) {
-                billed = true
+            // Drain only the existing request. Bound both time and bytes; never send more content or retry.
+            try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    val downstream = isDownstreamDisconnect(e) || e is kotlinx.coroutines.CancellationException
+                    proof.origin = if (downstream) "DOWNSTREAM" else "GATEWAY"
+                    proof.stage = if (downstream) "WRITE" else "TRANSFORM"
+                    if (downstream) kotlinx.coroutines.withTimeoutOrNull(1500L) {
+                        var remaining = 262144
+                        while (remaining > 0) {
+                            val next = chunks.receiveCatching().getOrNull() ?: break
+                            remaining -= next.encodeToByteArray().size
+                            if (remaining < 0 || runCatching { accumulator.feed(next) }.isFailure) break
+                        }
+                    }
+                    chunks.cancel()
+                    proof.received = accumulator.usage() != null
+                    proof.terminal = accumulator.terminalSeen()
                     kotlinx.coroutines.withTimeoutOrNull(5000) {
-                        bill(token, channel, rewritten, accumulator.usage(), group, groupSource, startMs, ttfbMs, status = "partial")
+                        bill(token, channel, rewritten, accumulator.usage(), group, groupSource, startMs, ttfbMs, "partial", proof)
                     } ?: log.warn("relay partial-bill timed out on disconnect channel=${channel.id}")
                 }
-            }
+            } finally { chunks.cancel() }
             when {
                 e is kotlinx.coroutines.CancellationException -> throw e  // 结构化并发：必须重抛
                 isDownstreamDisconnect(e) -> {
@@ -939,11 +1003,17 @@ class RelayEngine(
         }
         // 上游截断/出错（非下游断连——下游断连在 catch 内已 return）：按网络失败策略计 Key 失败。
         // 首字节后不重试渠道（外层对 PARTIAL 直接 return），只累计失败用于自动禁用/轮转。
-        if (aborted) channelLogic.recordKeyFailure(keyId, "stream_truncated")
-        if (!billed) {
-            bill(token, channel, rewritten, accumulator.usage(), group, groupSource, startMs, ttfbMs,
-                 status = if (aborted) "partial" else if (accumulator.usage() != null) "ok" else "partial")
+        proof.received = accumulator.usage() != null
+        proof.terminal = accumulator.terminalSeen()
+        if (aborted) {
+            proof.origin = "UPSTREAM"
+            proof.stage = if (openError != null) "READ" else "TRUNCATED"
         }
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            bill(token, channel, rewritten, accumulator.usage(), group, groupSource, startMs, ttfbMs,
+                if (aborted || !proof.received) "partial" else "ok", proof)
+        }
+        if (aborted) channelLogic.recordKeyFailure(keyId, "stream_truncated")
         if (aborted) RelayOutcome.PARTIAL else RelayOutcome.SUCCESS
     }
 
@@ -991,8 +1061,9 @@ class RelayEngine(
      * 上游明确拒绝了请求（我们收到了它的 4xx 响应）：没有产生用量，预留当场释放。
      * 不释放的话结算单停在 UPSTREAM_STARTED，等 worker TTL 转人工，期间一直锁着用户的余额。
      */
-    private suspend fun releaseObserved() {
+    private suspend fun releaseObserved(rejected: Boolean = false) {
         val s = settlement ?: return
+        if (rejected) MeterEvidence("HTTP").apply { stage = "REJECTED"; source = "NONE" }.save(s.settlementId)
         settlementLogic.requestRelease(s.settlementId, bySettlementStatus(s.settlementId))
         settlementLogic.release(s.settlementId)
     }
@@ -1008,6 +1079,7 @@ class RelayEngine(
         ttfbMs: Long?,
         /** null = 由 bill 自己判定（非流式 2xx 走这条）；流式调用方按 terminalSeen/aborted 显式给。 */
         status: String? = null,
+        proof: MeterEvidence,
     ) {
         val s = settlement ?: run {
             log.error("relay bill without reservation model=${rewritten.requestModel}（不应发生）")
@@ -1022,8 +1094,22 @@ class RelayEngine(
             val reason = if (snapped == null) "pricing snapshot invalid" else "usage missing, invalid or unbillable"
             log.error("CRITICAL settlement $reason sid=${s.settlementId} model=${rewritten.requestModel} holding reservation")
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                settlementLogic.markManualReview(s.settlementId, model.Settlement.UPSTREAM_STARTED, model.Settlement.ACTION_FINALIZE, reason)
+                if (proof.stage == null) proof.stage = if (snapped == null) "PRICING" else "METERING"
+                neton.database.dbContext().transaction {
+                    proof.save(s.settlementId)
+                    settlementLogic.markManualReview(s.settlementId, model.Settlement.UPSTREAM_STARTED,
+                        if (proof.downstream == 0L) model.Settlement.ACTION_RELEASE else model.Settlement.ACTION_FINALIZE, reason)
+                }
             }
+            return
+        }
+        if (proof.downstream == 0L) {
+            if (proof.stage == null) proof.stage = "NO_OUTPUT"
+            neton.database.dbContext().transaction {
+                proof.save(s.settlementId)
+                settlementLogic.releaseUndelivered(s.settlementId, usageJson(usage ?: Usage()), amounts.cost, "no confirmed output")
+            }
+            settlementLogic.release(s.settlementId)
             return
         }
         val effectiveUsage = usage ?: Usage()
@@ -1053,6 +1139,8 @@ class RelayEngine(
             var last: SettlementLogic.TransitionResult? = null
             repeat(3) { attempt ->
                 last = runCatching {
+                    neton.database.dbContext().transaction {
+                    proof.save(s.settlementId)
                     settlementLogic.markFinalizePending(
                         settlementId = s.settlementId,
                         usageJson = usageJson(effectiveUsage),
@@ -1063,6 +1151,7 @@ class RelayEngine(
                         ttfbMs = ttfbMs, latencyMs = now() - startMs,
                         usage = effectiveUsage,
                     )
+                    }
                 }.getOrElse { e ->
                     log.warn("settlement T3 attempt=${attempt + 1} failed sid=${s.settlementId}: ${e.message}")
                     null
@@ -1142,12 +1231,6 @@ class RelayEngine(
     }
 
     /** 识别下游断连（IO/传输层）异常：类名/消息含 IO/Closed/Broken/pipe/reset/Channel。 */
-    private fun isDownstreamDisconnect(e: Throwable): Boolean {
-        val n = (e::class.simpleName ?: "") + " " + (e.message ?: "")
-        return listOf("IOException", "Closed", "Broken", "pipe", "reset", "ClosedWriteChannel", "ChannelWrite")
-            .any { n.contains(it, ignoreCase = true) }
-    }
-
     private suspend fun recordLog(
         token: GatewayToken, channel: Channel, rewritten: Rewritten, usage: Usage,
         group: String, groupSource: GroupSource, startMs: Long, status: String, errorCode: String?, ttfbMs: Long?,

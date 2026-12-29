@@ -44,10 +44,17 @@ class RequestRewriterTest {
     }
 
     @Test
-    fun streamOptionsNotOverwrittenIfPresent() {
-        val body = """{"model":"gpt-test","stream":true,"stream_options":{"include_usage":false}}"""
+    fun internalMeterWinsButPreservesOptions() {
+        val body = """{"model":"gpt-test","stream":true,"stream_options":{"include_usage":false,"other":1}}"""
         val r = RequestRewriter.rewrite(body, channel)
-        assertTrue(r.body.contains(""""include_usage":false"""))
+        assertTrue(r.body.contains(""""include_usage":true"""))
+        assertTrue(r.body.contains(""""other":1"""))
+        assertTrue(r.hideUsage)
+        val h = HideUsage()
+        assertEquals("",h.feed("data: {\"us"))
+        val output = h.feed("age\":{},\"choices\":[]}\n\ndata: [DONE]\n\n")
+        assertEquals("data: [DONE]\n\n",output)
+        assertTrue(RequestRewriter.injectIncludeUsage("""{"stream_options":null}""").contains("include_usage"))
     }
 
     @Test
